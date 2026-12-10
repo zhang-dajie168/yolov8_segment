@@ -2,26 +2,155 @@
 
 import rclpy
 from rclpy.node import Node
-from rclpy.executors import SingleThreadedExecutor
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from sensor_msgs.msg import Image
-from geometry_msgs.msg import PolygonStamped, Point32
+from geometry_msgs.msg import PointStamped, Point32
+from geometry_msgs.msg import PolygonStamped
 from cv_bridge import CvBridge
 import cv2
 import numpy as np
 import time
-import traceback
-import gc  # ✅ 导入 GC 模块
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
+from collections import deque
+import copy
 import os
+
 from ament_index_python.packages import get_package_share_directory
 
 from .yolov8_segment_model import YOLOv8_Seg
 from .BOTSort_rdk import BOTSORT, OSNetReID
 
 
+class TrackedTarget:
+    """跟踪目标信息类 - 使用__slots__优化内存"""
+    __slots__ = ('track_id', 'bbox', 'feature', 'height_pixels', 'first_seen_time',
+                 'last_seen_time', 'last_update_time', 'lost_frames', 'is_recovered',
+                 'is_switched', 'original_track_id', 'recovery_time', 'update_paused',
+                 'feature_history', 'last_feature_save_time', 'feature_save_interval',
+                 'feature_history_size')
+
+    def __init__(self, track_id: int, bbox: List[float], feature: np.ndarray,
+                 height_pixels: float, timestamp: float,
+                 feature_history_size: int = 5, feature_save_interval: float = 1.0):
+        self.track_id = track_id
+        self.bbox = bbox
+        self.feature = feature
+        self.height_pixels = height_pixels
+        self.first_seen_time = timestamp
+        self.last_seen_time = timestamp
+        self.last_update_time = timestamp
+        self.lost_frames = 0
+        self.is_recovered = False
+        self.is_switched = False
+        self.original_track_id = track_id
+        self.recovery_time = None
+        self.update_paused = False
+
+        self.feature_save_interval = feature_save_interval
+        self.feature_history_size = feature_history_size
+        self.feature_history: deque = deque(maxlen=feature_history_size)
+        self.last_feature_save_time = timestamp
+        if feature is not None and np.any(feature):
+            self.feature_history.append(feature.copy())
+
+    def update(self, bbox: List[float], feature: np.ndarray, height_pixels: float, timestamp: float):
+        self.bbox = bbox
+        self.feature = feature
+        self.height_pixels = height_pixels
+        self.last_seen_time = timestamp
+        self.last_update_time = timestamp
+        self.lost_frames = 0
+        self.is_recovered = False
+        self._maybe_save_feature(feature, timestamp)
+
+    def _maybe_save_feature(self, feature: np.ndarray, timestamp: float):
+        if feature is None or not np.any(feature):
+            return
+        if timestamp - self.last_feature_save_time >= self.feature_save_interval:
+            self.feature_history.append(feature.copy())
+            self.last_feature_save_time = timestamp
+
+    def mark_lost(self):
+        self.lost_frames += 1
+        self.update_paused = True
+        self.recovery_time = None
+
+    def mark_recovered(self, timestamp: float):
+        self.is_recovered = True
+        self.lost_frames = 0
+        self.recovery_time = None
+        self.update_paused = False
+
+    def switch_to_new_id(self, new_track_id: int):
+        self.is_switched = True
+        self.track_id = new_track_id
+
+    def get_smoothed_feature(self) -> Optional[np.ndarray]:
+        """保留方法，不再被找回逻辑调用"""
+        if not self.feature_history:
+            return self.feature if self.feature is not None and np.any(self.feature) else None
+        stacked = np.stack(list(self.feature_history), axis=0).astype(np.float32)
+        mean_feat = np.mean(stacked, axis=0)
+        norm = np.linalg.norm(mean_feat)
+        if norm > 1e-8:
+            mean_feat = mean_feat / norm
+        return mean_feat.astype(np.float32)
+
+    def top3_mean_similarity(self, sims: np.ndarray) -> float:
+        """降序取最高 3 个（不足 3 个取全部）求平均"""
+        if sims.size == 0:
+            return 0.0
+        k = min(3, len(sims))
+        topk = np.sort(sims)[::-1][:k]
+        return float(np.mean(topk))
+
+    def get_recent_features(self, k: int = 4) -> list:
+        """取最近 k 个历史特征（旧→新顺序）"""
+        if not self.feature_history:
+            if self.feature is not None and np.any(self.feature):
+                return [self.feature]
+            return []
+        hist = list(self.feature_history)
+        return hist[-k:] if len(hist) > k else hist
+
+    def _filter_outliers(self, features: list, median_sim_thresh: float = 0.5) -> list:
+        """用中位数特征剔除离群特征"""
+        if len(features) <= 2:
+            return features
+        stacked = np.stack(features, axis=0).astype(np.float32)
+        median_feat = np.median(stacked, axis=0)
+        mn = np.linalg.norm(median_feat)
+        if mn < 1e-8:
+            return features
+        median_feat = median_feat / mn
+        kept = []
+        for f in features:
+            fn = np.linalg.norm(f)
+            if fn < 1e-8:
+                continue
+            sim = float(np.dot(f, median_feat) / (fn * mn + 1e-8))
+            if sim >= median_sim_thresh:
+                kept.append(f)
+        return kept if len(kept) >= 2 else features
+
+
 class YOLOv8SegROSNode(Node):
-    
+    def __init__(self):
+        super().__init__('yolov8_hand_track_node')
+
+        self._declare_parameters()
+        self._get_parameters()
+
+        self.min_process_interval = 1.0 / self.max_processing_fps if self.max_processing_fps > 0 else 0.0
+        self.last_process_time = time.time()
+
+        self._initialize_components()
+        self._initialize_variables()
+
+        self.get_logger().info("YOLOv8 Seg Track Node initialized (center-3s lock + ReID recovery)")
+        self.print_parameters()
+
     def _resolve_model_path(self, p: str) -> str:
         if not p:
             return p
@@ -29,56 +158,41 @@ class YOLOv8SegROSNode(Node):
             return p
         pkg_share = get_package_share_directory('yolov8_segment')
         return os.path.join(pkg_share, p)
-    
-    def __init__(self):
-        super().__init__('yolov8_seg_track_node')
 
-        # ---------- 参数声明 ----------
+    def _declare_parameters(self):
         self.declare_parameter('model_path', '')
         self.declare_parameter('conf_threshold', 0.3)
         self.declare_parameter('iou_threshold', 0.45)
-        # 检测帧率上限：<=0 表示不限制，来一帧处理一帧
-        self.declare_parameter('max_processing_fps', 0.0)
+        self.declare_parameter('max_processing_fps', 15)
         self.declare_parameter('tracking_protection_time', 5.0)
         self.declare_parameter('reid_similarity_threshold', 0.8)
         self.declare_parameter('height_change_threshold', 0.15)
         self.declare_parameter('lost_timeout_threshold', 10.0)
         self.declare_parameter('reid_model_path', 'osnet_64x128_nv12.bin')
-        self.declare_parameter('mask_alpha', 0.3)
-        self.declare_parameter('draw_detections', False)
         self.declare_parameter('min_mask_points', 10)
-        self.declare_parameter('enable_debug_log', False)
         self.declare_parameter('center_rect_width_ratio', 0.3)
         self.declare_parameter('center_confirm_time', 3.0)
         self.declare_parameter('draw_center_zone', True)
-        self.declare_parameter('input_topic', '/camera_58/image_raw')
+        self.declare_parameter('mask_alpha', 0.3)
+        self.declare_parameter('draw_detections', False)
         self.declare_parameter('input_encoding', 'nv12')
-        
-        # 可视化参数（/seg_track/combined 检测图像：默认开启，不节流，逐检测帧输出）
+        self.declare_parameter('track_cleanup_age', 5.0)
+        self.declare_parameter('input_topic', '/camera_58/image_raw')
         self.declare_parameter('enable_visualization', True)
         self.declare_parameter('visual_publish_width', 640)
-        # <=0 表示每个检测帧都发布一张图
-        self.declare_parameter('visual_publish_fps', 0.0)
         self.declare_parameter('visual_encoding', 'rgb8')
-        self.declare_parameter('enable_fps_log', True)
-        self.declare_parameter('enable_profile_log', True)
-        
-        # ReID 节流参数
-        self.declare_parameter('reid_feature_interval', 2.0)  # ✅ 从 1.0s 提高到 2.0s
-        self.declare_parameter('reid_try_interval', 0.5)      # ✅ 放宽找回间隔
-        self.declare_parameter('reid_max_attempts', 3)        # ✅ 减少重试次数
-        self.declare_parameter('reid_max_candidates', 2)      # ✅ 减少候选对比
-        self.declare_parameter('fps_log_interval', 2.0)
-        self.declare_parameter('draw_contour_only_targets', True)
-        # 轮廓 / 跟踪框（PolygonStamped）统一发布频率，默认 10Hz
-        self.declare_parameter('telemetry_publish_fps', 10.0)
-        # ===== [FIX-3] 新增：找回窗口用尽后的二次重置周期系数 =====
-        self.declare_parameter('reid_retry_reset_ratio', 0.5)
-        # ===== [FIX-3] 新增：非锁定目标清理年龄参数化 =====
-        self.declare_parameter('track_cleanup_age', 5.0)
+        self.declare_parameter('lost_frame_skip_height_threshold', 5)
+        self.declare_parameter('feature_history_size', 5)
+        self.declare_parameter('feature_save_interval', 1.0)
+        # ★ max + top3avg 双门限参数
+        self.declare_parameter('reid_max_similarity_threshold', 0.68)
+        self.declare_parameter('reid_top3_avg_threshold', 0.63)
+        self.declare_parameter('reid_recent_feature_k', 4)
+        self.declare_parameter('reid_outlier_median_thresh', 0.5)
+        self.declare_parameter('reid_soft_height_threshold', 0.35)
 
-        # ---------- 获取参数 ----------
-        model_path = self._resolve_model_path(self.get_parameter('model_path').value)
+    def _get_parameters(self):
+        self.model_path = self._resolve_model_path(self.get_parameter('model_path').value)
         self.conf_threshold = self.get_parameter('conf_threshold').value
         self.iou_threshold = self.get_parameter('iou_threshold').value
         self.max_processing_fps = self.get_parameter('max_processing_fps').value
@@ -86,64 +200,56 @@ class YOLOv8SegROSNode(Node):
         self.reid_similarity_threshold = self.get_parameter('reid_similarity_threshold').value
         self.height_change_threshold = self.get_parameter('height_change_threshold').value
         self.lost_timeout_threshold = self.get_parameter('lost_timeout_threshold').value
-        self.mask_alpha = self.get_parameter('mask_alpha').value
-        self.draw_detections = self.get_parameter('draw_detections').value
         self.min_mask_points = self.get_parameter('min_mask_points').value
-        self.enable_debug_log = self.get_parameter('enable_debug_log').value
         self.center_rect_width_ratio = self.get_parameter('center_rect_width_ratio').value
         self.center_confirm_time = self.get_parameter('center_confirm_time').value
         self.draw_center_zone = self.get_parameter('draw_center_zone').value
-        self.input_topic = self.get_parameter('input_topic').value
+        self.mask_alpha = self.get_parameter('mask_alpha').value
+        self.draw_detections = self.get_parameter('draw_detections').value
         self.input_encoding = self.get_parameter('input_encoding').value
-        
+        self.track_cleanup_age = self.get_parameter('track_cleanup_age').value
+        self.input_topic = self.get_parameter('input_topic').value
         self.enable_visualization = self.get_parameter('enable_visualization').value
         self.visual_publish_width = self.get_parameter('visual_publish_width').value
-        self.visual_publish_fps = self.get_parameter('visual_publish_fps').value
         self.visual_encoding = self.get_parameter('visual_encoding').value
-        self.enable_fps_log = self.get_parameter('enable_fps_log').value
-        self.enable_profile_log = self.get_parameter('enable_profile_log').value
-        self.reid_feature_interval = self.get_parameter('reid_feature_interval').value
-        self.reid_try_interval = self.get_parameter('reid_try_interval').value
-        self.reid_max_attempts = self.get_parameter('reid_max_attempts').value
-        self.reid_max_candidates = self.get_parameter('reid_max_candidates').value
-        self.fps_log_interval = self.get_parameter('fps_log_interval').value
-        self.draw_contour_only_targets = self.get_parameter('draw_contour_only_targets').value
-        self.telemetry_publish_fps = self.get_parameter('telemetry_publish_fps').value
-        # ===== [FIX-3] =====
-        self.reid_retry_reset_ratio = self.get_parameter('reid_retry_reset_ratio').value
-        self.track_cleanup_age = self.get_parameter('track_cleanup_age').value
+        self.lost_frame_skip_height_threshold = self.get_parameter('lost_frame_skip_height_threshold').value
+        self.feature_history_size = self.get_parameter('feature_history_size').value
+        self.feature_save_interval = self.get_parameter('feature_save_interval').value
+        self.reid_max_similarity_threshold = self.get_parameter('reid_max_similarity_threshold').value
+        self.reid_top3_avg_threshold = self.get_parameter('reid_top3_avg_threshold').value
+        self.reid_recent_feature_k = self.get_parameter('reid_recent_feature_k').value
+        self.reid_outlier_median_thresh = self.get_parameter('reid_outlier_median_thresh').value
+        self.reid_soft_height_threshold = self.get_parameter('reid_soft_height_threshold').value
 
-        self.min_process_interval = 1.0 / self.max_processing_fps if self.max_processing_fps > 0 else 0.0
-        self.last_process_time = 0.0
-        self._processing = False
+    def print_parameters(self):
+        self.get_logger().info("===== 参数配置信息 =====")
+        self.get_logger().info(f"置信度阈值: {self.conf_threshold}")
+        self.get_logger().info(f"IoU阈值: {self.iou_threshold}")
+        self.get_logger().info(f"最大处理帧率: {self.max_processing_fps}FPS")
+        self.get_logger().info(f"跟踪保护时间: {self.tracking_protection_time}s")
+        self.get_logger().info(f"ReID单值阈值(<=5帧): {self.reid_similarity_threshold}")
+        self.get_logger().info(f"ReID max门限(>5帧): {self.reid_max_similarity_threshold}")
+        self.get_logger().info(f"ReID top3avg门限(>5帧): {self.reid_top3_avg_threshold}")
+        self.get_logger().info(f"取最近历史特征数: {self.reid_recent_feature_k}")
+        self.get_logger().info(f"离群剔除中位阈值: {self.reid_outlier_median_thresh}")
+        self.get_logger().info(f"软高度约束阈值: {self.reid_soft_height_threshold}")
+        self.get_logger().info(f"高度变化阈值(<=5帧): {self.height_change_threshold}")
+        self.get_logger().info(f"丢失超时阈值: {self.lost_timeout_threshold}s")
+        self.get_logger().info(f"中心锁定确认时间: {self.center_confirm_time}s")
+        self.get_logger().info(f"中心区域宽度比例: {self.center_rect_width_ratio}")
+        self.get_logger().info(f"输入话题: {self.input_topic} ({self.input_encoding})")
+        self.get_logger().info(f"可视化: {self.enable_visualization} | 宽={self.visual_publish_width} | 编码={self.visual_encoding}")
+        self.get_logger().info(f"丢失帧数跳过高度过滤阈值: {self.lost_frame_skip_height_threshold}帧")
+        self.get_logger().info(f"特征历史队列长度: {self.feature_history_size}")
+        self.get_logger().info(f"特征保存间隔: {self.feature_save_interval}s")
+        self.get_logger().info("=========================")
 
-        # 轮廓 / 跟踪框 发布限频（默认 10Hz，两个话题共用同一频率，各自独立计时）
-        self.telemetry_pub_interval = 1.0 / self.telemetry_publish_fps if self.telemetry_publish_fps > 0 else 0.0
-        self.last_track_box_pub_time = 0.0
-        self.last_contour_pub_time = 0.0
-
-        # 可视化发布限频（0 = 每帧都发，不节流）
-        self.visual_publish_interval = 1.0 / self.visual_publish_fps if self.visual_publish_fps > 0 else 0.0
-        self.last_visual_publish_time = 0.0
-
-        # 统计与计时
-        self._detect_frame_count = 0
-        self._last_stat_time = time.time()
-        self._reid_time = 0.0
-        self._reid_count = 0
-
-        self._prof = {
-            'nv12_parse': 0.0, 'infer': 0.0, 'postprocess': 0.0,
-            'nv12_to_bgr': 0.0, 'tracker': 0.0, 'contour': 0.0,
-            'visual_draw': 0.0, 'visual_publish': 0.0, 'track_box_publish': 0.0,
-        }
-        self._prof_count = 0
-
-        # ---------- 初始化模型与编码器 ----------
-        self.model = YOLOv8_Seg(model_path, self.conf_threshold, self.iou_threshold)
-        self.get_logger().info(f"yolo_model模型加载成功: {model_path}")
-
+    def _initialize_components(self):
         reid_model_path = self._resolve_model_path(self.get_parameter('reid_model_path').value)
+
+        self.model = YOLOv8_Seg(self.model_path, self.conf_threshold, self.iou_threshold)
+        self.get_logger().info(f"yolo_seg模型加载成功: {self.model_path}")
+
         self.reid_encoder = None
         try:
             self.reid_encoder = OSNetReID(reid_model_path)
@@ -151,13 +257,12 @@ class YOLOv8SegROSNode(Node):
         except Exception as e:
             self.get_logger().error(f"ReID模型加载失败: {e}")
 
-        # ---------- 初始化跟踪器 ----------
         tracker_args = {
             'track_high_thresh': 0.25,
             'track_low_thresh': 0.1,
             'new_track_thresh': 0.25,
-            'track_buffer': 10,          # ✅ 从 10 降到 5：旧 ID 约 0.5s 内消亡，与 0.5s ReID 首试错开
-            'match_thresh': 0.68,       # ✅ 从 0.68 提到 0.75：抑制旧 ID 误复活
+            'track_buffer': 10,
+            'match_thresh': 0.68,
             'fuse_score': False,
             'gmc_method': 'sparseOptFlow',
             'proximity_thresh': 0.5,
@@ -165,7 +270,6 @@ class YOLOv8SegROSNode(Node):
             'with_reid': False,
             'reid_model_path': reid_model_path
         }
-        
         self.tracker = BOTSORT(tracker_args)
 
         self.bridge = CvBridge()
@@ -176,49 +280,43 @@ class YOLOv8SegROSNode(Node):
             depth=1
         )
 
-        self.image_sub = self.create_subscription(Image, self.input_topic, self.image_callback, image_qos)
-        self._latest_msg = None
-        self.process_timer = self.create_timer(0.1, self.on_timer)
+        self.image_sub = self.create_subscription(
+            Image, self.input_topic, self.image_callback, image_qos)
 
         if self.enable_visualization:
             self.detect_pose_pub = self.create_publisher(Image, 'seg_track/combined', image_qos)
         else:
             self.detect_pose_pub = None
-            
+
         self.track_box_pub = self.create_publisher(PolygonStamped, 'seg_track/track_box', 10)
         self.contour_pub = self.create_publisher(PolygonStamped, 'seg_track/contours', 10)
 
-        # ---------- 跟踪状态 ----------
+    def _initialize_variables(self):
         self.tracked_persons: Dict[int, Dict] = {}
         self.current_tracking_id = None
+        self.tracked_targets: Dict[int, TrackedTarget] = {}
         self.target_lost_time: Optional[float] = None
         self.last_lock_time: Optional[float] = None
-        self.tracked_targets: Dict[int, Dict] = {}
         self.lock_fixed = False
+        self.lost_frame_count: int = 0
         self.center_candidates: Dict[int, float] = {}
+        self.center_half_width = 0.0
+        self._frame_contours: Dict[int, np.ndarray] = {}
         self.person_class_id = 0
 
-        self._reid_attempt = 0
-        self._last_reid_try = 0.0
-        self._frame_contours: Dict[int, np.ndarray] = {}
+    def calculate_iou(self, box1, box2):
+        x1_1, y1_1, x2_1, y2_1 = box1
+        x1_2, y1_2, x2_2, y2_2 = box2
+        inter_x1 = max(x1_1, x1_2)
+        inter_y1 = max(y1_1, y1_2)
+        inter_x2 = min(x2_1, x2_2)
+        inter_y2 = min(y2_1, y2_2)
+        inter_area = max(0, inter_x2 - inter_x1) * max(0, inter_y2 - inter_y1)
+        area1 = (x2_1 - x1_1) * (y2_1 - y1_1)
+        area2 = (x2_2 - x1_2) * (y2_2 - y1_2)
+        union_area = area1 + area2 - inter_area
+        return inter_area / union_area if union_area > 0 else 0
 
-        self.center_half_width = 0.0
-        self._nv12_width = 0
-        self._nv12_height = 0
-        self._nv12_valid = False
-
-        # ✅ 核心：彻底关闭 Python 的垃圾回收，消灭毫秒级毛刺
-        gc.disable()
-
-        self.get_logger().info(
-            f"Node initialized (input={self.input_topic}, encoding={self.input_encoding}, "
-            f"Max FPS={'unlimited' if self.max_processing_fps <= 0 else f'{self.max_processing_fps:g}'}).")
-        self.get_logger().info(
-            f"Pub policy: combined={'every frame' if self.visual_publish_interval <= 0 else f'{self.visual_publish_fps:g}Hz'} "
-            f"(enabled={self.enable_visualization}), "
-            f"contours/track_box={self.telemetry_publish_fps:g}Hz, GC disabled.")
-
-    # ---------- 提取轮廓 ----------
     def extract_contour(self, mc, corp, protos, original_h, original_w):
         x1_c = max(0, min(int(corp[0]), 160))
         y1_c = max(0, min(int(corp[1]), 160))
@@ -256,7 +354,6 @@ class YOLOv8SegROSNode(Node):
         contour_orig[:, 1] = np.clip(contour_orig[:, 1], 0, original_h - 1)
         return contour_orig
 
-    # ---------- 特征提取 ----------
     def extract_feature_from_bbox(self, image: np.ndarray, bbox: List[float]) -> np.ndarray:
         x1, y1, x2, y2 = map(int, bbox)
         h, w = image.shape[:2]
@@ -269,169 +366,304 @@ class YOLOv8SegROSNode(Node):
         crop = image[y1:y2, x1:x2]
         if crop.size == 0:
             return np.zeros(512, dtype=np.float32)
-        if self.reid_encoder is None:
-            return np.zeros(512, dtype=np.float32)
         try:
-            t = time.time()
-            feat = self.reid_encoder.extract_feature(crop)
-            self._reid_time += (time.time() - t) * 1000.0
-            self._reid_count += 1
-            return feat
+            if self.reid_encoder is not None:
+                return self.reid_encoder.extract_feature(crop)
+            else:
+                return np.zeros(512, dtype=np.float32)
         except Exception as e:
             self.get_logger().warn(f"Feature extraction failed: {e}")
             return np.zeros(512, dtype=np.float32)
 
-    # ---------- 特征低频更新 ----------
+    def _compute_similarities(self, features: list, candidate: np.ndarray) -> np.ndarray:
+        """矩阵化计算候选与多个历史特征的余弦相似度"""
+        if not features:
+            return np.array([], dtype=np.float32)
+        stacked = np.stack(features, axis=0).astype(np.float32)
+        cn = np.linalg.norm(candidate)
+        if cn < 1e-8:
+            return np.zeros(len(features), dtype=np.float32)
+        norms = np.linalg.norm(stacked, axis=1, keepdims=True)
+        norms = np.maximum(norms, 1e-8)
+        sims = (stacked / norms) @ (candidate / cn)
+        return sims.astype(np.float32)
+
     def save_tracked_target(self, track_id: int, bbox: List[float], image: np.ndarray, timestamp: float):
         if track_id not in self.tracked_targets:
             feature = self.extract_feature_from_bbox(image, bbox)
-            self.tracked_targets[track_id] = {
-                'bbox': bbox,
-                'feature': feature,
-                'height_pixels': bbox[3] - bbox[1],
-                'first_seen_time': timestamp,
-                'last_seen_time': timestamp,
-                'last_feature_time': timestamp,
-                'lost_frames': 0,
-                'is_recovered': False,
-                'original_track_id': track_id,
-            }
-        else:
-            target = self.tracked_targets[track_id]
-            target['bbox'] = bbox
-            target['last_seen_time'] = timestamp
-            target['lost_frames'] = 0
-            target['height_pixels'] = bbox[3] - bbox[1]
-            # ✅ 当时间间隔大于 2 秒才更新特征，大幅降低 NPU 占用
-            if timestamp - target.get('last_feature_time', 0.0) > self.reid_feature_interval:
-                target['feature'] = self.extract_feature_from_bbox(image, bbox)
-                target['last_feature_time'] = timestamp
+            height_pixels = bbox[3] - bbox[1]
+            self.tracked_targets[track_id] = TrackedTarget(
+                track_id, bbox, feature, height_pixels, timestamp,
+                feature_history_size=self.feature_history_size,
+                feature_save_interval=self.feature_save_interval)
+            return
 
- 
-     # ---------- 找回节流 ----------
-    def try_recover_lost_target(self, current_tracks, image, timestamp):
+        target = self.tracked_targets[track_id]
+
+        if target.update_paused:
+            target.bbox = bbox
+            target.height_pixels = bbox[3] - bbox[1]
+            target.last_seen_time = timestamp
+            target.lost_frames = 0
+            return
+
+        feature = self.extract_feature_from_bbox(image, bbox)
+        height_pixels = bbox[3] - bbox[1]
+        target.update(bbox, feature, height_pixels, timestamp)
+
+    def try_recover_lost_target(self, current_tracks: List[Dict], image: np.ndarray, timestamp: float) -> Optional[int]:
+        """立即尝试找回丢失的跟踪目标
+
+        - lost_frame_count <= 阈值：高度过滤 + 前一帧特征单值匹配（原逻辑）
+        - lost_frame_count >  阈值：软高度约束 + max + top3均值 双门限
+        """
         if self.current_tracking_id is None or self.current_tracking_id not in self.tracked_targets:
             return None
+
         target = self.tracked_targets[self.current_tracking_id]
 
         if self.target_lost_time is None:
             self.target_lost_time = timestamp
-            self._reid_attempt = 0
-            self._last_reid_try = 0.0
-            self.get_logger().info(f"目标 {self.current_tracking_id} 丢失，开始ReID匹配找回")
+            self.get_logger().info(f"目标 {self.current_tracking_id} 丢失，开始立即ReID匹配找回")
+
+        skip_height_filter = self.lost_frame_count > self.lost_frame_skip_height_threshold
+
+        if skip_height_filter:
+            use_dual = True
+            recent = target.get_recent_features(self.reid_recent_feature_k)
+            recent = target._filter_outliers(recent, self.reid_outlier_median_thresh)
+            match_features = recent if recent else [target.feature]
+            self.get_logger().info(
+                f"目标 {self.current_tracking_id} 已丢失 {self.lost_frame_count} 帧 "
+                f"(>{self.lost_frame_skip_height_threshold})，使用 {len(match_features)} 个历史特征，"
+                f"判定: max≥{self.reid_max_similarity_threshold} 且 top3avg≥{self.reid_top3_avg_threshold}"
+            )
+        else:
+            use_dual = False
+            match_features = [target.feature]
+            self.get_logger().info(
+                f"目标 {self.current_tracking_id} 丢失 {self.lost_frame_count} 帧 "
+                f"(<={self.lost_frame_skip_height_threshold})，使用前一帧特征单值匹配 "
+                f"(阈值={self.reid_similarity_threshold})"
+            )
+
+        if not match_features or all(f is None or not np.any(f) for f in match_features):
+            self.get_logger().warning(f"目标 {self.current_tracking_id} 无可用特征，跳过找回")
             return None
 
-        if timestamp - self._last_reid_try < self.reid_try_interval:
-            return None
+        candidate_tracks = []
+        for track in current_tracks:
+            tid = track['track_id']
+            is_currently_tracked = (
+                tid in self.tracked_persons and
+                self.tracked_persons[tid]['is_tracking'] and
+                tid != self.current_tracking_id
+            )
+            if not is_currently_tracked:
+                candidate_tracks.append(track)
 
-        # ===== [FIX-2] 尝试次数用尽后，周期性重置（而非永久放弃） =====
-        if self._reid_attempt >= self.reid_max_attempts:
-            reset_period = max(self.reid_try_interval, self.lost_timeout_threshold * self.reid_retry_reset_ratio)
-            if timestamp - self._last_reid_try > reset_period:
-                self._reid_attempt = 0
-                self.get_logger().info(
-                    f"目标 {self.current_tracking_id} ReID 尝试窗口用尽，重置计数再次尝试")
-            else:
-                return None
-        # ===== [FIX-2] end =====
-
-        self._last_reid_try = timestamp
-        self._reid_attempt += 1
-
-        candidate_tracks = [t for t in current_tracks if t['track_id'] != self.current_tracking_id]
         if not candidate_tracks:
             return None
 
-        target_height = target['height_pixels']
-        candidate_tracks.sort(
-            key=lambda t: abs((t['bbox'][3] - t['bbox'][1]) - target_height)
-        )
-        candidate_tracks = candidate_tracks[:self.reid_max_candidates]
+        target_height_pixels = target.height_pixels
+        self.get_logger().info(f"目标 {self.current_tracking_id} 丢失时高度: {target_height_pixels:.1f}px")
 
-        target_feature = target['feature']
         best_match_id = None
-        best_similarity = 0.0
+        best_score = -1.0
+        best_info = None
+
         for track in candidate_tracks:
+            track_id = track['track_id']
             bbox = track['bbox']
             x1, y1, x2, y2 = bbox
-            candidate_height = y2 - y1
-            height_ratio = candidate_height / target_height if target_height > 0 else 1.0
+            candidate_height_pixels = y2 - y1
+            height_ratio = candidate_height_pixels / target_height_pixels if target_height_pixels > 0 else 0.0
             height_change = abs(1.0 - height_ratio)
-            if height_change > self.height_change_threshold:
-                continue
+
+            if use_dual:
+                if height_change > self.reid_soft_height_threshold:
+                    self.get_logger().warning(
+                        f"候选 ID:{track_id} 高度变化 {height_change:.3f} > 软阈值 "
+                        f"{self.reid_soft_height_threshold}, 拒绝")
+                    continue
+            else:
+                if height_change > self.height_change_threshold:
+                    self.get_logger().warning(
+                        f"候选 ID:{track_id} 高度变化 {height_change:.3f} > 阈值 "
+                        f"{self.height_change_threshold}, 跳过")
+                    continue
+
             candidate_feature = self.extract_feature_from_bbox(image, bbox)
-            if candidate_feature is not None and np.any(candidate_feature):
-                similarity = np.dot(target_feature, candidate_feature) / (
-                    np.linalg.norm(target_feature) * np.linalg.norm(candidate_feature) + 1e-8
+            if candidate_feature is None or not np.any(candidate_feature):
+                continue
+
+            sims = self._compute_similarities(match_features, candidate_feature)
+            if sims.size == 0:
+                continue
+
+            if use_dual:
+                for idx, s in enumerate(sims):
+                    self.get_logger().info(f"  [候选 ID:{track_id}] 历史特征#{idx} 相似度: {s:.4f}")
+
+            s_max = float(sims.max())
+            s_top3 = target.top3_mean_similarity(sims)
+
+            if use_dual:
+                ok = (s_max >= self.reid_max_similarity_threshold and
+                      s_top3 >= self.reid_top3_avg_threshold)
+                self.get_logger().info(
+                    f"候选 ID:{track_id} max={s_max:.4f} top3avg={s_top3:.4f} "
+                    f"高度变化={height_change:.3f} {'✓' if ok else '✗'}"
                 )
-                if similarity > best_similarity:
-                    best_similarity = similarity
-                    best_match_id = track['track_id']
+                score = 0.6 * s_max + 0.4 * s_top3
+            else:
+                ok = s_max >= self.reid_similarity_threshold
+                self.get_logger().info(
+                    f"候选 ID:{track_id} sim={s_max:.4f} 高度变化={height_change:.3f} "
+                    f"{'✓' if ok else '✗'}"
+                )
+                score = s_max
 
-        if best_match_id is not None and best_similarity >= self.reid_similarity_threshold:
+            if ok and score > best_score:
+                best_score = score
+                best_match_id = track_id
+                best_info = (s_max, s_top3, height_change)
+
+        if best_match_id is not None:
+            s_max, s_top3, hc = best_info
             self.get_logger().info(
-                f"目标 {self.current_tracking_id} ReID找回成功，匹配ID {best_match_id}, 相似度 {best_similarity:.3f}")
+                f"目标 {self.current_tracking_id} ReID找回成功! 匹配ID:{best_match_id} "
+                f"max={s_max:.4f} top3avg={s_top3:.4f} 丢失帧数={self.lost_frame_count} "
+                f"高度变化={hc:.3f} 使用特征={'历史双门限' if use_dual else '前一帧'}"
+            )
 
-            # ===== [FIX-1] 找回成功后迁移旧 ID 的历史记录到新 ID，避免轨迹断裂 =====
-            old_id = self.current_tracking_id
-            new_id = best_match_id
-            if old_id in self.tracked_targets:
-                old_rec = self.tracked_targets[old_id]
-                if new_id in self.tracked_targets:
-                    new_rec = self.tracked_targets[new_id]
-                    # 保留更早的首次出现时间
-                    new_rec['first_seen_time'] = min(
-                        old_rec.get('first_seen_time', timestamp),
-                        new_rec.get('first_seen_time', timestamp))
-                    # 标记为找回，并继承原始 ID
-                    new_rec['is_recovered'] = True
-                    new_rec['original_track_id'] = old_rec.get('original_track_id', old_id)
-                    # 若旧记录有更完整的丢失计数历史，合并（取较小值表示更活跃）
-                    new_rec['lost_frames'] = min(
-                        new_rec.get('lost_frames', 0), old_rec.get('lost_frames', 0))
+            target_bbox = next(t['bbox'] for t in candidate_tracks if t['track_id'] == best_match_id)
+            target.mark_recovered(timestamp)
+            target.update_paused = False
+            target.recovery_time = None
+
+            if best_match_id != self.current_tracking_id:
+                if best_match_id in self.tracked_targets:
+                    new_target = self.tracked_targets[best_match_id]
+                    merged_history = list(target.feature_history)
+                    for f in new_target.feature_history:
+                        if not any(np.allclose(f, old_f, atol=1e-6) for old_f in merged_history):
+                            merged_history.append(f)
+                    merged_history = merged_history[-self.feature_history_size:]
+                    new_target.feature_history.clear()
+                    for f in merged_history:
+                        new_target.feature_history.append(f)
+                    new_target.last_feature_save_time = timestamp
+
+                    new_target.switch_to_new_id(best_match_id)
+                    new_target.original_track_id = self.current_tracking_id
+                    new_target.mark_recovered(timestamp)
+                    new_target.update_paused = False
+                    new_target.recovery_time = None
+                    self.get_logger().info(
+                        f"已迁移 {len(merged_history)} 个历史特征到新 ID {best_match_id}"
+                    )
                 else:
-                    # 新 ID 尚未建立记录，直接继承旧记录
-                    self.tracked_targets[new_id] = old_rec
-                    self.tracked_targets[new_id]['is_recovered'] = True
-                    self.tracked_targets[new_id]['original_track_id'] = old_rec.get(
-                        'original_track_id', old_id)
-                # 删除旧 ID 记录，避免残留与 5s 后清理造成的特征基准漂移
-                del self.tracked_targets[old_id]
-            # ===== [FIX-1] end =====
+                    target.switch_to_new_id(best_match_id)
+                    target.original_track_id = self.current_tracking_id
+                    self.tracked_targets[best_match_id] = target
 
-            self.current_tracking_id = new_id
+            self.save_tracked_target(best_match_id, target_bbox, image, timestamp)
+
             self.target_lost_time = None
-            self._reid_attempt = 0
-            self._last_reid_try = 0.0
-            if new_id in self.tracked_targets:
-                self.tracked_targets[new_id]['lost_frames'] = 0
-                self.tracked_targets[new_id]['last_seen_time'] = timestamp
-            if new_id in self.tracked_persons:
-                self.tracked_persons[new_id]['is_tracking'] = True
-                self.tracked_persons[new_id]['last_seen_time'] = timestamp
-            # 原 ID 在 tracked_persons 中的记录也清理（避免残留）
-            if old_id in self.tracked_persons and old_id != new_id:
-                old_person = self.tracked_persons.pop(old_id, None)
-                if old_person is not None and new_id in self.tracked_persons:
-                    # 继承首次出现时间
-                    self.tracked_persons[new_id]['first_seen_time'] = min(
-                        self.tracked_persons[new_id].get('first_seen_time', timestamp),
-                        old_person.get('first_seen_time', timestamp))
-            # ===== [FIX-4] 找回成功后强制清空候选字典，避免旧候选 ID 残留造成黄框叠加 =====
-            self.center_candidates.clear()
-            # ===== [FIX-4] end =====
-            self.lock_fixed = True
-            return new_id
+            self.lost_frame_count = 0
+
+            if best_match_id in self.tracked_persons:
+                self.tracked_persons[best_match_id]['is_tracking'] = True
+                self.tracked_persons[best_match_id]['tracking_start_time'] = timestamp
+                self.tracked_persons[best_match_id]['last_seen_time'] = timestamp
+
+            return best_match_id
+
+        self.get_logger().warning(
+            f"目标 {self.current_tracking_id} ReID找回失败: 无候选通过 max+top3avg 双门限"
+        )
+        return None
+
+    def _verify_target_with_reid(self, target: TrackedTarget, track: Dict,
+                                 image: np.ndarray, timestamp: float) -> Optional[int]:
+        """目标重新出现时的 ReID 验证，与找回逻辑保持同一数学口径"""
+        track_id = track['track_id']
+        bbox = track['bbox']
+        x1, y1, x2, y2 = bbox
+        candidate_height_pixels = y2 - y1
+        target_height_pixels = target.height_pixels
+        height_ratio = candidate_height_pixels / target_height_pixels if target_height_pixels > 0 else 0.0
+        height_change = abs(1.0 - height_ratio)
+
+        skip_height_filter = self.lost_frame_count > self.lost_frame_skip_height_threshold
+
+        if not skip_height_filter:
+            if height_change > self.height_change_threshold:
+                self.get_logger().warning(
+                    f"验证 ID:{track_id} 高度变化 {height_change:.3f} > {self.height_change_threshold}, 失败")
+                return None
+            match_features = [target.feature]
+            use_dual = False
         else:
-            self.get_logger().debug(
-                f"ReID找回失败 (attempt {self._reid_attempt}/{self.reid_max_attempts}), 最佳相似度 {best_similarity:.3f}")
+            if height_change > self.reid_soft_height_threshold:
+                self.get_logger().warning(
+                    f"验证 ID:{track_id} 高度变化 {height_change:.3f} > 软阈值 "
+                    f"{self.reid_soft_height_threshold}, 失败")
+                return None
+            recent = target.get_recent_features(self.reid_recent_feature_k)
+            recent = target._filter_outliers(recent, self.reid_outlier_median_thresh)
+            match_features = recent if recent else [target.feature]
+            use_dual = True
+
+        if not match_features or all(f is None or not np.any(f) for f in match_features):
             return None
 
-    # ---------- NV12 解析 ----------
+        candidate_feature = self.extract_feature_from_bbox(image, bbox)
+        if candidate_feature is None or not np.any(candidate_feature):
+            return None
+
+        sims = self._compute_similarities(match_features, candidate_feature)
+        if sims.size == 0:
+            return None
+
+        s_max = float(sims.max())
+        s_top3 = target.top3_mean_similarity(sims)
+
+        if use_dual:
+            ok = (s_max >= self.reid_max_similarity_threshold and
+                  s_top3 >= self.reid_top3_avg_threshold)
+            self.get_logger().info(
+                f"验证 ID:{track_id} max={s_max:.4f} top3avg={s_top3:.4f} "
+                f"高度变化={height_change:.3f} {'✓' if ok else '✗'}")
+        else:
+            ok = s_max >= self.reid_similarity_threshold
+            self.get_logger().info(
+                f"验证 ID:{track_id} sim={s_max:.4f} 高度变化={height_change:.3f} "
+                f"{'✓' if ok else '✗'}")
+
+        if not ok:
+            return None
+
+        target.mark_recovered(timestamp)
+        target.update_paused = False
+        target.recovery_time = None
+        self.save_tracked_target(target.track_id, bbox, image, timestamp)
+        self.target_lost_time = None
+        self.lost_frame_count = 0
+
+        if track_id in self.tracked_persons:
+            self.tracked_persons[track_id]['is_tracking'] = True
+            self.tracked_persons[track_id]['last_seen_time'] = timestamp
+            if track_id != target.track_id:
+                self.tracked_persons[track_id]['tracking_start_time'] = timestamp
+
+        self.get_logger().info(f"ReID验证成功: ID {track_id}")
+        return track_id
+
     def parse_nv12_message(self, msg):
         width = msg.width
         total_bytes = len(msg.data)
-
         if total_bytes % (width * 3 // 2) == 0:
             height = total_bytes // (width * 3 // 2)
         else:
@@ -444,7 +676,6 @@ class YOLOv8SegROSNode(Node):
                 if rows > target_rows:
                     nv12_array = nv12_array[:target_rows, :]
                 return nv12_array, width, height
-
         nv12_array = np.frombuffer(msg.data, dtype=np.uint8).reshape((height * 3 // 2, width))
         return nv12_array, width, height
 
@@ -454,27 +685,19 @@ class YOLOv8SegROSNode(Node):
             nv12_array = nv12_array[:expected_rows, :]
         return cv2.cvtColor(nv12_array, cv2.COLOR_YUV2BGR_NV12)
 
-    # ---------- 主回调：来一帧处理一帧（不节流，检测跑满实际算力） ----------
     def image_callback(self, msg):
-        self._latest_msg = msg
-
-    def on_timer(self):
-        msg = self._latest_msg
-        self._latest_msg = None
-        if msg is None:
-            return
-        self.process_frame(msg)
-
-    def process_frame(self, msg):
         current_time = time.time()
-        t_start = time.time()
-        contour_published = False
-        t_nv12_parse = t_infer = t_postprocess = t_nv12_to_bgr = 0.0
-        t_tracker = t_contour = t_visual_draw = t_visual_publish = t_track_box_publish = 0.0
+        if self.min_process_interval > 0 and current_time - self.last_process_time < self.min_process_interval:
+            return
+
+        self.last_process_time = current_time
 
         try:
-            # 1. NV12 解析
-            ts = time.time()
+            if self.input_encoding and msg.encoding.lower() != self.input_encoding.lower():
+                self.get_logger().warn(
+                    f"消息 encoding={msg.encoding} 与参数 input_encoding={self.input_encoding} 不一致，"
+                    f"将按消息实际 encoding 处理")
+
             if msg.encoding.lower() != 'nv12':
                 cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
                 original_h, original_w = cv_image.shape[:2]
@@ -483,35 +706,15 @@ class YOLOv8SegROSNode(Node):
                 bgr_for_tracker = cv_image
             else:
                 nv12_array, original_w, original_h = self.parse_nv12_message(msg)
-                if not self._nv12_valid or self._nv12_width != original_w or self._nv12_height != original_h:
-                    self._nv12_width = original_w
-                    self._nv12_height = original_h
-                    self._nv12_valid = True
-                    self.get_logger().info(f"NV12 尺寸确认: {original_w}x{original_h}, data_len={len(msg.data)}")
-            t_nv12_parse = (time.time() - ts) * 1000.0
-
-            # 2. 推理
-            ts = time.time()
-            if msg.encoding.lower() == 'nv12':
                 outputs = self.model.c2numpy(self.model.forward_nv12(nv12_array))
-            t_infer = (time.time() - ts) * 1000.0
-
-            # 3. 后处理
-            ts = time.time()
-            ids, scores, bboxes, corpes, mces, protos = self.model.postProcess(outputs)
-            t_postprocess = (time.time() - ts) * 1000.0
-
-            # 4. NV12 -> BGR
-            ts = time.time()
-            if msg.encoding.lower() == 'nv12':
                 bgr_for_tracker = self.nv12_to_bgr(nv12_array, original_w, original_h)
-            t_nv12_to_bgr = (time.time() - ts) * 1000.0
+
+            ids, scores, bboxes, corpes, mces, protos = self.model.postProcess(outputs)
 
             self.center_half_width = original_w * self.center_rect_width_ratio / 2.0
             center_x = original_w / 2.0
             center_y = original_h / 2.0
 
-            # 5. 构建检测列表
             detections = []
             mask_infos = []
             for i, (class_id, score, bbox, corp, mc) in enumerate(zip(ids, scores, bboxes, corpes, mces)):
@@ -521,26 +724,25 @@ class YOLOv8SegROSNode(Node):
                     continue
                 x1, y1, x2, y2 = bbox
                 w, h = x2 - x1, y2 - y1
-                cx, cy = x1 + w / 2, y1 + h / 2
-                detections.append([cx, cy, w, h, float(score), int(class_id)])
+                detections.append([x1, y1, w, h, float(score), int(class_id)])
                 mask_infos.append((mc, corp, protos, (x1, y1, x2, y2)))
 
-            # 6. 跟踪器更新
-            ts = time.time()
             tracking_results = self.tracker.update(detections, bgr_for_tracker)
-            t_tracker = (time.time() - ts) * 1000.0
 
-            # 7. 构建当前帧映射
             current_track_ids = set()
             track_id_to_bbox = {}
             track_id_to_detidx = {}
+
             for track in tracking_results:
-                x, y, w, h, track_id, score, cls, det_idx = track
+                x, y, w, h, track_id, score, cls = track[:7]
                 track_id = int(track_id)
-                current_track_ids.add(track_id)
                 x1, y1, x2, y2 = int(x), int(y), int(x + w), int(y + h)
+                current_track_ids.add(track_id)
                 track_id_to_bbox[track_id] = (x1, y1, x2, y2)
+
+                det_idx = self._match_det_idx((x1, y1, x2, y2), mask_infos)
                 track_id_to_detidx[track_id] = det_idx
+
                 if track_id not in self.tracked_persons:
                     self.tracked_persons[track_id] = {
                         'is_tracking': False,
@@ -553,7 +755,6 @@ class YOLOv8SegROSNode(Node):
 
             self._frame_contours.clear()
 
-            # 8. 中心区锁定
             if not self.lock_fixed:
                 for track_id, bbox in track_id_to_bbox.items():
                     cx_obj = (bbox[0] + bbox[2]) / 2.0
@@ -569,179 +770,168 @@ class YOLOv8SegROSNode(Node):
                                 if track_id in self.tracked_persons:
                                     self.tracked_persons[track_id]['is_tracking'] = True
                                     self.tracked_persons[track_id]['tracking_start_time'] = current_time
-                                bbox = track_id_to_bbox[track_id]
-                                # ✅ 直接提取特征并保存
-                                self.save_tracked_target(track_id, bbox, bgr_for_tracker, current_time)
-                                self.get_logger().info(
-                                    f"自动锁定目标 ID {track_id} (在中心区持续 {duration:.1f}s)")
-                                self.center_candidates.clear()
-                                break
+                                    self.save_tracked_target(track_id, list(bbox), bgr_for_tracker, current_time)
+                                    self.get_logger().info(
+                                        f"🎯 中心区域锁定目标 ID {track_id} (持续 {duration:.1f}s), "
+                                    )
+                                    self.center_candidates.clear()
+                                    break
                     else:
                         if track_id in self.center_candidates:
                             del self.center_candidates[track_id]
 
-            # 9. 锁定目标状态更新
+            contour_published = False
             if self.current_tracking_id is not None:
                 if self.current_tracking_id not in current_track_ids:
+                    self.lost_frame_count += 1
+
+                    if self.current_tracking_id in self.tracked_targets:
+                        self.tracked_targets[self.current_tracking_id].mark_lost()
+                    if self.current_tracking_id in self.tracked_persons:
+                        self.tracked_persons[self.current_tracking_id]['is_tracking'] = False
+
                     if self.target_lost_time is None:
                         self.target_lost_time = current_time
-                        self._reid_attempt = 0
-                        self._last_reid_try = 0.0
-                        self.get_logger().warning(f"目标 {self.current_tracking_id} 丢失")
+                        self.get_logger().warning(
+                            f"目标 {self.current_tracking_id} 丢失，启动ReID找回 "
+                            f"(丢失帧数: {self.lost_frame_count})"
+                        )
+                    else:
+                        self.get_logger().info(
+                            f"目标 {self.current_tracking_id} 持续丢失中, "
+                            f"已丢失 {self.lost_frame_count} 帧"
+                        )
+
+                    if current_time - self.target_lost_time > self.lost_timeout_threshold:
+                        self.get_logger().warning(
+                            f"目标 {self.current_tracking_id} 丢失超过 {self.lost_timeout_threshold}s，释放锁定")
+                        self._clear_tracking_target()
                     else:
                         current_tracks_dict = [{'track_id': tid, 'bbox': bbox}
                                                for tid, bbox in track_id_to_bbox.items()]
                         recovered_id = self.try_recover_lost_target(
                             current_tracks_dict, bgr_for_tracker, current_time)
                         if recovered_id is not None:
+                            old_id = self.current_tracking_id
                             self.current_tracking_id = recovered_id
                             self.target_lost_time = None
                             self.lock_fixed = True
-                            self.get_logger().info(f"目标找回成功，新ID {recovered_id}")
-                        else:
-                            if current_time - self.target_lost_time > self.lost_timeout_threshold:
-                                self.get_logger().warning(
-                                    f"目标 {self.current_tracking_id} 丢失超时，释放锁定")
-                                # ===== [FIX-3] 超时释放：重置找回尝试计数，并标记旧目标失效但不删除 =====
-                                lost_id = self.current_tracking_id
-                                self.current_tracking_id = None
-                                self.target_lost_time = None
-                                self.last_lock_time = None
-                                self.lock_fixed = False
-                                self.center_candidates.clear()
-                                self._reid_attempt = 0
-                                self._last_reid_try = 0.0
-                                # 保留 tracked_targets 供后续比对，但标记 is_recovered=False，
-                                # 并刷新 last_feature_time，避免该人重新进入中心区时复用过期特征
-                                if lost_id in self.tracked_targets:
-                                    self.tracked_targets[lost_id]['is_recovered'] = False
-                                    self.tracked_targets[lost_id]['last_feature_time'] = 0.0
-                                # ===== [FIX-3] end =====
+                            if recovered_id in self.tracked_persons:
+                                self.tracked_persons[recovered_id]['is_tracking'] = True
+                                self.tracked_persons[recovered_id]['tracking_start_time'] = current_time
+                                self.tracked_persons[recovered_id]['last_seen_time'] = current_time
+                            if recovered_id in track_id_to_bbox:
+                                self.save_tracked_target(
+                                    recovered_id, list(track_id_to_bbox[recovered_id]),
+                                    bgr_for_tracker, current_time)
+                            self.get_logger().info(
+                                f"ReID找回成功，从ID {old_id} 切换到新ID: {recovered_id}")
                 else:
                     if self.target_lost_time is not None:
-                        self.target_lost_time = None
-                        self.get_logger().info(f"目标 {self.current_tracking_id} 重新出现")
-                    bbox = track_id_to_bbox[self.current_tracking_id]
-                    self.save_tracked_target(self.current_tracking_id, bbox, bgr_for_tracker, current_time)
-                    det_idx = track_id_to_detidx.get(self.current_tracking_id, -1)
-                    if det_idx != -1 and det_idx < len(mask_infos):
-                        ts = time.time()
-                        mc, corp, protos, _ = mask_infos[det_idx]
-                        contour = self.extract_contour(mc, corp, protos, original_h, original_w)
-                        t_contour += (time.time() - ts) * 1000.0
-                        if contour is not None and len(contour) > 0:
-                            self._frame_contours[det_idx] = contour
-                            if rclpy.ok():
-                                self.publish_contour(contour, self.current_tracking_id, msg.header)
-                                contour_published = True
+                        track = {
+                            'track_id': self.current_tracking_id,
+                            'bbox': list(track_id_to_bbox[self.current_tracking_id])
+                        }
+                        if self.current_tracking_id in self.tracked_targets:
+                            verified_id = self._verify_target_with_reid(
+                                self.tracked_targets[self.current_tracking_id],
+                                track, bgr_for_tracker, current_time)
+                            if verified_id is not None:
+                                self.target_lost_time = None
+                                if self.current_tracking_id in self.tracked_targets:
+                                    self.tracked_targets[self.current_tracking_id].lost_frames = 0
+                                self.get_logger().info(
+                                    f"目标 {self.current_tracking_id} 重新出现，ReID验证成功，继续跟踪")
+                            else:
+                                if self.current_tracking_id in self.tracked_targets:
+                                    self.tracked_targets[self.current_tracking_id].mark_lost()
+                                self.lost_frame_count += 1
+                                if current_time - self.target_lost_time > self.lost_timeout_threshold:
+                                    self.get_logger().warning(
+                                        f"目标 {self.current_tracking_id} ReID验证失败超时，释放锁定")
+                                    self._clear_tracking_target()
+                        else:
+                            self.target_lost_time = None
+                            self.lost_frame_count = 0
 
-            # 没轮廓时发布空包保持频率
+                    if self.current_tracking_id is not None:
+                        bbox = track_id_to_bbox[self.current_tracking_id]
+                        self.save_tracked_target(
+                            self.current_tracking_id, list(bbox), bgr_for_tracker, current_time)
+                        self.lost_frame_count = 0
+                        det_idx = track_id_to_detidx.get(self.current_tracking_id, -1)
+                        if det_idx != -1 and det_idx < len(mask_infos):
+                            mc, corp, protos, _ = mask_infos[det_idx]
+                            contour = self.extract_contour(mc, corp, protos, original_h, original_w)
+                            if contour is not None and len(contour) > 0:
+                                self._frame_contours[det_idx] = contour
+                                if rclpy.ok():
+                                    self.publish_contour(contour, self.current_tracking_id, msg.header)
+                                    contour_published = True
+
             if rclpy.ok() and not contour_published:
                 empty_msg = PolygonStamped()
                 empty_msg.header = msg.header
                 empty_msg.header.frame_id = "track_none"
                 self.contour_pub.publish(empty_msg)
 
-            # 10. 清理过期目标
             self._cleanup_old_tracks(current_time, current_track_ids)
 
-            # 11. 可视化（仅在开启时执行）
-            if self.enable_visualization:
-                if self.visual_publish_interval <= 0 or (current_time - self.last_visual_publish_time) >= self.visual_publish_interval:
-                    self.last_visual_publish_time = current_time
-
-                    ts = time.time()
-                    display_image = self.draw_visualization(
-                        bgr_for_tracker, tracking_results, mask_infos,
-                        center_x, center_y, self.center_half_width, original_w, original_h,
-                        self.center_candidates, self.center_confirm_time,
-                        lock_fixed=self.lock_fixed   # ✅ [FIX-5] 传入锁定状态
-                    )
-                    t_visual_draw = (time.time() - ts) * 1000.0
-
-                    if self.visual_publish_width > 0 and display_image.shape[1] > self.visual_publish_width:
-                        h, w = display_image.shape[:2]
-                        scale = float(self.visual_publish_width) / float(w)
-                        new_size = (self.visual_publish_width, int(h * scale))
-                        display_image = cv2.resize(display_image, new_size, interpolation=cv2.INTER_AREA)
-
-                    ts = time.time()
-                    if self.visual_encoding.lower() == 'rgb8':
-                        display_out = cv2.cvtColor(display_image, cv2.COLOR_BGR2RGB)
-                        combined_msg = self.bridge.cv2_to_imgmsg(display_out, encoding='rgb8')
-                    else:
-                        combined_msg = self.bridge.cv2_to_imgmsg(display_image, encoding='bgr8')
-                    combined_msg.header = msg.header
-                    if rclpy.ok() and self.detect_pose_pub is not None:
-                        self.detect_pose_pub.publish(combined_msg)
-                    t_visual_publish = (time.time() - ts) * 1000.0
-
-            # ✅ 12. 发布跟踪框 (限频 10Hz，与轮廓同一频率)
-            ts = time.time()
-            if rclpy.ok():
-                self.publish_track_box(tracking_results, msg.header)
-            t_track_box_publish = (time.time() - ts) * 1000.0
-
-            # 13. 性能累计
-            self._prof['nv12_parse'] += t_nv12_parse
-            self._prof['infer'] += t_infer
-            self._prof['postprocess'] += t_postprocess
-            self._prof['nv12_to_bgr'] += t_nv12_to_bgr
-            self._prof['tracker'] += t_tracker
-            self._prof['contour'] += t_contour
-            self._prof['visual_draw'] += t_visual_draw
-            self._prof['visual_publish'] += t_visual_publish
-            self._prof['track_box_publish'] += t_track_box_publish
-            self._prof_count += 1
-
-            # 14. fps 日志
-            self._detect_frame_count += 1
-            t_end = time.time()
-            if self.enable_fps_log and (t_end - self._last_stat_time) >= self.fps_log_interval:
-                elapsed = t_end - self._last_stat_time
-                fps = self._detect_frame_count / elapsed
-                total_ms = (t_end - t_start) * 1000.0
-                reid_avg = self._reid_time / max(1, self._reid_count)
-                reid_cnt = self._reid_count
-
-                if self.enable_profile_log and self._prof_count > 0:
-                    n = self._prof_count
-                    avg = {k: v / n for k, v in self._prof.items()}
-                    self.get_logger().info(
-                        f"detect fps: {fps:.2f} | last: {total_ms:.1f} ms | "
-                        f"avg(n={n}): "
-                        f"nv12_parse={avg['nv12_parse']:.1f} "
-                        f"infer={avg['infer']:.1f} "
-                        f"post={avg['postprocess']:.1f} "
-                        f"nv12_to_bgr={avg['nv12_to_bgr']:.1f} "
-                        f"tracker={avg['tracker']:.1f} "
-                        f"contour={avg['contour']:.1f} "
-                        f"visual_draw={avg['visual_draw']:.1f} "
-                        f"visual_pub={avg['visual_publish']:.1f} "
-                        f"trackbox_pub={avg['track_box_publish']:.1f} ms | "
-                        f"reid_avg={reid_avg:.1f}ms count={reid_cnt}")
-                else:
-                    self.get_logger().info(
-                        f"detect fps: {fps:.2f}, last frame: {total_ms:.1f} ms, "
-                        f"reid_avg={reid_avg:.1f}ms count={reid_cnt}")
-
-                self._detect_frame_count = 0
-                self._last_stat_time = t_end
-                for k in self._prof:
-                    self._prof[k] = 0.0
-                self._prof_count = 0
-                self._reid_time = 0.0
-                self._reid_count = 0
+            self._publish_results(
+                bgr_for_tracker, tracking_results, mask_infos, msg.header,
+                center_x, center_y, original_w, original_h)
 
         except Exception as e:
-            if not rclpy.ok():
-                return
-            self.get_logger().error(f"Image processing error: {str(e)}\n{traceback.format_exc()}")
-        finally:
-            self.last_process_time = time.time()
-            self._processing = False
+            self.get_logger().error(f"Image processing error: {str(e)}")
 
-    # ---------- 发布轮廓 ----------
+    def _match_det_idx(self, track_bbox, mask_infos, iou_thresh=0.3):
+        if not mask_infos:
+            return -1
+        tx1, ty1, tx2, ty2 = track_bbox
+        best_idx = -1
+        best_iou = iou_thresh
+        for idx, (mc, corp, protos, bbox) in enumerate(mask_infos):
+            dx1, dy1, dx2, dy2 = bbox
+            ix1 = max(tx1, dx1); iy1 = max(ty1, dy1)
+            ix2 = min(tx2, dx2); iy2 = min(ty2, dy2)
+            iw = max(0, ix2 - ix1); ih = max(0, iy2 - iy1)
+            inter = iw * ih
+            if inter <= 0:
+                continue
+            area_t = max(1, (tx2 - tx1) * (ty2 - ty1))
+            area_d = max(1, (dx2 - dx1) * (dy2 - dy1))
+            iou = inter / float(area_t + area_d - inter + 1e-8)
+            if iou > best_iou:
+                best_iou = iou
+                best_idx = idx
+        return best_idx
+
+    def _publish_results(self, image, tracks, mask_infos, header,
+                         center_x, center_y, image_w, image_h):
+        if self.enable_visualization and self.detect_pose_pub is not None:
+            display_image = self.draw_visualization(
+                image, tracks, mask_infos, center_x, center_y,
+                self.center_half_width, image_w, image_h)
+
+            if self.visual_publish_width > 0 and display_image.shape[1] > self.visual_publish_width:
+                h, w = display_image.shape[:2]
+                scale = float(self.visual_publish_width) / float(w)
+                new_size = (self.visual_publish_width, int(h * scale))
+                display_image = cv2.resize(display_image, new_size, interpolation=cv2.INTER_AREA)
+
+            if self.visual_encoding.lower() == 'rgb8':
+                display_out = cv2.cvtColor(display_image, cv2.COLOR_BGR2RGB)
+                combined_msg = self.bridge.cv2_to_imgmsg(display_out, encoding='rgb8')
+            else:
+                combined_msg = self.bridge.cv2_to_imgmsg(display_image, encoding='bgr8')
+
+            combined_msg.header = header
+            if rclpy.ok():
+                self.detect_pose_pub.publish(combined_msg)
+
+        if rclpy.ok():
+            self.publish_track_box(tracks, header)
+
     def publish_contour(self, contour, track_id, header):
         polygon_msg = PolygonStamped()
         polygon_msg.header = header
@@ -758,7 +948,6 @@ class YOLOv8SegROSNode(Node):
             polygon_msg.polygon.points.append(p)
         self.contour_pub.publish(polygon_msg)
 
-    # ---------- 发布跟踪框 ----------
     def publish_track_box(self, tracks, header):
         polygon_msg = PolygonStamped()
         polygon_msg.header = header
@@ -771,7 +960,7 @@ class YOLOv8SegROSNode(Node):
                     target_track = track
                     break
             if target_track is not None:
-                x, y, w, h, track_id, score, cls, det_idx = target_track
+                x, y, w, h, track_id, score, cls = target_track[:7]
                 x1, y1, x2, y2 = int(x), int(y), int(x + w), int(y + h)
                 points.append(Point32(x=float(track_id), y=1.0, z=0.0))
                 points.append(Point32(x=float(x1), y=float(y1), z=0.0))
@@ -785,10 +974,10 @@ class YOLOv8SegROSNode(Node):
         polygon_msg.polygon.points = points
         self.track_box_pub.publish(polygon_msg)
 
-    # ---------- 可视化：复用轮廓缓存 ----------
-    def draw_visualization(self, image, tracks, mask_infos, center_x, center_y, center_half_width,
-                           image_w, image_h, center_candidates, center_confirm_time, lock_fixed=False):
+    def draw_visualization(self, image, tracks, mask_infos, center_x, center_y,
+                           center_half_width, image_w, image_h):
         display = image.copy()
+
         if self.draw_center_zone:
             x1 = int(max(0, center_x - center_half_width))
             x2 = int(min(image_w - 1, center_x + center_half_width))
@@ -806,253 +995,109 @@ class YOLOv8SegROSNode(Node):
             cv2.putText(display, "Center Zone", (x1 + 5, 20),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, border_color, 1)
 
-        if self.draw_contour_only_targets:
-            keep_det_idx = set()
-            if self.current_tracking_id is not None:
-                for track in tracks:
-                    if int(track[4]) == self.current_tracking_id:
-                        det_idx = track[7]
-                        if det_idx != -1:
-                            keep_det_idx.add(det_idx)
-                        break
-            for track in tracks:
-                tid = int(track[4])
-                if tid in center_candidates:
-                    det_idx = track[7]
-                    if det_idx != -1:
-                        keep_det_idx.add(det_idx)
-        else:
-            keep_det_idx = set(range(len(mask_infos)))
-
         for det_idx, (mc, corp, protos, bbox) in enumerate(mask_infos):
-            if det_idx not in keep_det_idx:
-                continue
             contour = self._frame_contours.get(det_idx)
-            if contour is None:
-                contour = self.extract_contour(mc, corp, protos, image.shape[0], image.shape[1])
-                if contour is not None:
-                    self._frame_contours[det_idx] = contour
             if contour is not None and len(contour) > 0:
                 try:
                     cv2.polylines(display, [contour], True, (0, 255, 0), 1)
                 except cv2.error:
                     pass
 
-        # ===== [FIX-5] 先收集所有待画框，做同物理目标去重（IoU 抑制），再统一绘制 =====
-        draw_items = []   # 每项: (x1, y1, x2, y2, track_id, is_tracking, is_candidate)
         for track in tracks:
-            x, y, w, h, track_id, score, cls, det_idx = track
+            x, y, w, h, track_id, score, cls = track[:7]
             track_id = int(track_id)
-            if det_idx != -1 and det_idx < len(mask_infos):
-                _, _, _, bbox = mask_infos[det_idx]
-                x1, y1, x2, y2 = bbox
-            else:
-                x1, y1, x2, y2 = int(x), int(y), int(x + w), int(y + h)
+            x1, y1, x2, y2 = int(x), int(y), int(x + w), int(y + h)
 
             is_tracking = (track_id == self.current_tracking_id)
-            # ✅ 锁定已固定后，不再把任何 ID 视为候选（黄框只在未锁定阶段出现）
-            is_candidate = (not lock_fixed) and (not is_tracking) and (track_id in center_candidates)
-            draw_items.append((int(x1), int(y1), int(x2), int(y2), track_id, is_tracking, is_candidate))
+            is_candidate = (not self.lock_fixed) and (not is_tracking) and (track_id in self.center_candidates)
 
-        # 排序优先级：锁定目标 > 候选 > 普通；确保去重时锁定目标永远保留
-        draw_items.sort(key=lambda it: (0 if it[5] else (1 if it[6] else 2)))
-
-        kept_boxes = []   # 已保留框，用于 IoU 去重
-
-        def _iou(a, b):
-            ax1, ay1, ax2, ay2 = a[:4]
-            bx1, by1, bx2, by2 = b[:4]
-            ix1 = max(ax1, bx1); iy1 = max(ay1, by1)
-            ix2 = min(ax2, bx2); iy2 = min(ay2, by2)
-            iw = max(0, ix2 - ix1); ih = max(0, iy2 - iy1)
-            inter = iw * ih
-            if inter <= 0:
-                return 0.0
-            area_a = max(1, (ax2 - ax1) * (ay2 - ay1))
-            area_b = max(1, (bx2 - bx1) * (by2 - by1))
-            return inter / float(area_a + area_b - inter + 1e-8)
-
-        # IoU 阈值：0.5 以上认为是同一物理目标，抑制低优先级框
-        for item in draw_items:
-            x1, y1, x2, y2, track_id, is_tracking, is_candidate = item
-            dup = False
-            for kept in kept_boxes:
-                if _iou(item, kept) > 0.5:
-                    dup = True
-                    break
-            if dup:
-                continue
-            kept_boxes.append(item)
-
-            color = (0, 0, 255) if is_tracking else (255, 0, 0)
-            if is_candidate:
-                elapsed = time.time() - center_candidates[track_id]
-                remaining = max(0, center_confirm_time - elapsed)
+            if is_tracking:
+                color = (0, 0, 255)
+                thickness = 3
+                if self.target_lost_time is not None:
+                    label = f"TRACKING ID:{track_id} LOST({self.lost_frame_count}f)"
+                else:
+                    label = f"TRACKING ID:{track_id} {score:.2f}"
+            elif is_candidate:
+                elapsed = time.time() - self.center_candidates[track_id]
+                remaining = max(0, self.center_confirm_time - elapsed)
                 color = (0, 255, 255)
-                cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(display, f"Candidate {elapsed:.1f}s", (x1, y1 - 20),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
-                cv2.putText(display, f"Remain {remaining:.1f}s", (x1, y1 - 5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
+                thickness = 2
+                label = f"Candidate {elapsed:.1f}s (Remain {remaining:.1f}s)"
             else:
-                cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(display, f"ID:{track_id}", (x1, y1 - 5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
-        # ===== [FIX-5] end =====
+                color = (255, 0, 0)
+                thickness = 1
+                label = f"ID:{track_id} {score:.2f}"
+
+            cv2.rectangle(display, (x1, y1), (x2, y2), color, thickness)
+            cv2.putText(display, label, (x1, y1 - 5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+
         return display
 
-    def _cleanup_old_tracks(self, current_time, current_track_ids):
-        # ===== [FIX-3] 清理年龄参数化 =====
+    def _clear_tracking_target(self):
+        if self.current_tracking_id is not None:
+            target_id = self.current_tracking_id
+            if target_id in self.tracked_persons:
+                del self.tracked_persons[target_id]
+            if target_id in self.tracked_targets:
+                del self.tracked_targets[target_id]
+
+        self.current_tracking_id = None
+        self.target_lost_time = None
+        self.lock_fixed = False
+        self.last_lock_time = None
+        self.center_candidates.clear()
+        self.lost_frame_count = 0
+
+    def _cleanup_old_tracks(self, current_time: float, current_track_ids: set):
         max_track_age = self.track_cleanup_age
-        # ===== [FIX-6] 锁定固定后，清除非锁定目标的候选记录（避免黄框残留） =====
         if self.lock_fixed:
             for cid in list(self.center_candidates.keys()):
                 if cid != self.current_tracking_id:
                     del self.center_candidates[cid]
-        # ===== [FIX-6] end =====
+
         for track_id in list(self.tracked_persons.keys()):
             if track_id == self.current_tracking_id:
                 continue
             if track_id not in current_track_ids:
                 last_seen = self.tracked_persons[track_id]['last_seen_time']
                 if current_time - last_seen > max_track_age:
-                    del self.tracked_persons[track_id]
-                    if track_id in self.tracked_targets:
-                        del self.tracked_targets[track_id]
-                    if track_id in self.center_candidates:
-                        del self.center_candidates[track_id]
+                    self._remove_track(track_id)
+
+    def _remove_track(self, track_id: int):
+        if track_id in self.tracked_persons:
+            del self.tracked_persons[track_id]
+        if track_id in self.tracked_targets:
+            target = self.tracked_targets[track_id]
+            if target.is_switched and target.original_track_id not in self.tracked_targets:
+                original_id = target.original_track_id
+                self.tracked_targets[original_id] = copy.deepcopy(target)
+                self.tracked_targets[original_id].track_id = original_id
+                self.tracked_targets[original_id].is_switched = False
+            del self.tracked_targets[track_id]
+        if track_id in self.center_candidates:
+            del self.center_candidates[track_id]
 
 
 def main(args=None):
     rclpy.init(args=args)
+
     try:
         node = YOLOv8SegROSNode()
-        
-        executor = SingleThreadedExecutor()
+        executor = MultiThreadedExecutor()
         executor.add_node(node)
+
         try:
             executor.spin()
         finally:
             executor.shutdown()
             node.destroy_node()
+
     except Exception as e:
         print(f"Node initialization failed: {e}")
     finally:
         rclpy.shutdown()
-
-
-if __name__ == '__main__':
-    main()
-    def draw_visualization(self, image, tracks, mask_infos, center_x, center_y, center_half_width,
-                           image_w, image_h, center_candidates, center_confirm_time):
-        display = image.copy()
-        if self.draw_center_zone:
-            x1 = int(max(0, center_x - center_half_width))
-            x2 = int(min(image_w - 1, center_x + center_half_width))
-            y1 = 0
-            y2 = int(image_h - 1)
-
-            overlay = display.copy()
-            light_yellow = (150, 255, 255)
-            cv2.rectangle(overlay, (x1, y1), (x2, y2), light_yellow, -1)
-            cv2.addWeighted(overlay, 0.12, display, 0.88, 0, display)
-
-            border_color = (120, 230, 255)
-            cv2.rectangle(display, (x1, y1), (x2, y2), border_color, 1)
-            cv2.line(display, (int(center_x), y1), (int(center_x), y2), (100, 100, 240), 1)
-            cv2.putText(display, "Center Zone", (x1 + 5, 20),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, border_color, 1)
-
-        if self.draw_contour_only_targets:
-            keep_det_idx = set()
-            if self.current_tracking_id is not None:
-                for track in tracks:
-                    if int(track[4]) == self.current_tracking_id:
-                        det_idx = track[7]
-                        if det_idx != -1:
-                            keep_det_idx.add(det_idx)
-                        break
-            for track in tracks:
-                tid = int(track[4])
-                if tid in center_candidates:
-                    det_idx = track[7]
-                    if det_idx != -1:
-                        keep_det_idx.add(det_idx)
-        else:
-            keep_det_idx = set(range(len(mask_infos)))
-
-        for det_idx, (mc, corp, protos, bbox) in enumerate(mask_infos):
-            if det_idx not in keep_det_idx:
-                continue
-            contour = self._frame_contours.get(det_idx)
-            if contour is None:
-                contour = self.extract_contour(mc, corp, protos, image.shape[0], image.shape[1])
-                if contour is not None:
-                    self._frame_contours[det_idx] = contour
-            if contour is not None and len(contour) > 0:
-                try:
-                    cv2.polylines(display, [contour], True, (0, 255, 0), 1)
-                except cv2.error:
-                    pass
-
-        for track in tracks:
-            x, y, w, h, track_id, score, cls, det_idx = track
-            track_id = int(track_id)
-            if det_idx != -1 and det_idx < len(mask_infos):
-                _, _, _, bbox = mask_infos[det_idx]
-                x1, y1, x2, y2 = bbox
-            else:
-                x1, y1, x2, y2 = int(x), int(y), int(x + w), int(y + h)
-            is_tracking = (track_id == self.current_tracking_id)
-            color = (0, 0, 255) if is_tracking else (255, 0, 0)
-            if not is_tracking and track_id in center_candidates:
-                elapsed = time.time() - center_candidates[track_id]
-                remaining = max(0, center_confirm_time - elapsed)
-                color = (0, 255, 255)
-                cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(display, f"Candidate {elapsed:.1f}s", (x1, y1 - 20),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
-                cv2.putText(display, f"Remain {remaining:.1f}s", (x1, y1 - 5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
-            else:
-                cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(display, f"ID:{track_id}", (x1, y1 - 5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
-        return display
-
-    def _cleanup_old_tracks(self, current_time, current_track_ids):
-        # ===== [FIX-3] 清理年龄参数化 =====
-        max_track_age = self.track_cleanup_age
-        for track_id in list(self.tracked_persons.keys()):
-            if track_id == self.current_tracking_id:
-                continue
-            if track_id not in current_track_ids:
-                last_seen = self.tracked_persons[track_id]['last_seen_time']
-                if current_time - last_seen > max_track_age:
-                    del self.tracked_persons[track_id]
-                    if track_id in self.tracked_targets:
-                        del self.tracked_targets[track_id]
-                    if track_id in self.center_candidates:
-                        del self.center_candidates[track_id]
-
-
-def main(args=None):
-    rclpy.init(args=args)
-    try:
-        node = YOLOv8SegROSNode()
-        
-        executor = SingleThreadedExecutor()
-        executor.add_node(node)
-        try:
-            executor.spin()
-        finally:
-            executor.shutdown()
-            node.destroy_node()
-    except Exception as e:
-        print(f"Node initialization failed: {e}")
-    finally:
-        rclpy.shutdown()
-
 
 if __name__ == '__main__':
     main()

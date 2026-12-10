@@ -4,33 +4,33 @@ YOLOv8SegROSNode:
     model_path: "models/yolov8n_seg_person.bin"
     reid_model_path: "models/osnet_64x128_nv12.bin"
 
-    # ==================== 检测阈值 ====================
+    # 锁定参数
+    center_confirm_time: 3.0          # 站在中间多少秒锁定
+    center_rect_width_ratio: 0.3      # 中心区域宽度占图像比例
+    draw_center_zone: true            # 是否绘制中心区域
+
+    # ReID 找回
+    reid_similarity_threshold: 0.65
+    height_change_threshold: 0.3
+    lost_timeout_threshold: 10.0
+    
+    # 丢失5帧之后找回限制参数
+    lost_frame_skip_height_threshold: 5
+    feature_history_size: 6
+    feature_save_interval: 1.0
+
+    # ★ max + top3avg 双门限参数
+    reid_max_similarity_threshold: 0.68
+    reid_top3_avg_threshold: 0.63
+    reid_recent_feature_k: 4
+    reid_outlier_median_thresh: 0.5
+    reid_soft_height_threshold: 0.35
+
+
+    # 分割参数
     conf_threshold: 0.3
     iou_threshold: 0.45
-
-    # ==================== 处理性能与节流 ====================
-    max_processing_fps: 10.0
-
-    # ==================== 统一发布频率 ====================
-    telemetry_publish_fps: 10.0     # 轮廓/跟踪框 10Hz
-    visual_publish_fps: 10.0        # 可视化图像 10Hz（0=每帧）
-
-    # ==================== ReID 找回相关 ====================
-    reid_similarity_threshold: 0.73
-    height_change_threshold: 0.28
-    lost_timeout_threshold: 5.0     # ✅ 丢失超 5 秒未找回 → 释放锁定，重新等待中心区锁定
-    reid_try_interval: 0.5          # 每 0.5s 尝试一次 ReID
-    reid_max_attempts: 3            # 每个尝试窗口 3 次
-    reid_max_candidates: 2          # 每次对比 2 个候选
-    reid_feature_interval: 2.0      # 锁定目标每 2s 更新一次特征
-    reid_retry_reset_ratio: 0.3     # ✅ reset_period = 5.0*0.3 = 1.5s，5s内可尝试6次
-    track_cleanup_age: 5.0          # ✅ 与 lost_timeout_threshold 对齐，及时清理残留记录
-
-    # ==================== 跟踪与中心锁定 ====================
-    tracking_protection_time: 5.0
-    center_confirm_time: 3.0
-    center_rect_width_ratio: 0.3
-    draw_center_zone: true
+    min_mask_points: 10
 
     # ==================== 图像与可视化 ====================
     input_topic: "/camera_58/image_raw"
@@ -38,13 +38,3 @@ YOLOv8SegROSNode:
     enable_visualization: true
     visual_publish_width: 640
     visual_encoding: "rgb8"
-
-    # ==================== 轮廓 / 其他 ====================
-    min_mask_points: 10
-    draw_contour_only_targets: true
-
-    # ==================== 日志 ====================
-    enable_fps_log: true
-    enable_profile_log: true
-    enable_debug_log: false
-    fps_log_interval: 2.0
