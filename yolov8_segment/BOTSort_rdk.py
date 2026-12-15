@@ -159,103 +159,186 @@ class KalmanFilterXYWH:
 
 # -------------------- OSNet ReID模型 --------------------
 class OSNetReID:
-    """OSNet ReID模型（RDK X5优化版）"""
-    
-    def __init__(self, model_path, input_size=(64, 128)):
+    """OSNet ReID模型（RDK X5 128x256，支持三种预处理模式）"""
+
+    def __init__(self, model_path, input_size=(128, 256), preprocess_mode='native'):
         self.input_size = input_size
         self.width, self.height = input_size
-        
+        self.preprocess_mode = preprocess_mode
+
         if not os.path.exists(model_path):
             raise FileNotFoundError(f"模型文件不存在: {model_path}")
-        
-        # 预分配NV12缓冲区
+
         self.nv12_buffer = np.zeros((self.height * 3 // 2, self.width), dtype=np.uint8)
         self.y_plane = self.nv12_buffer[:self.height, :]
-        self.uv_plane = self.nv12_buffer[self.height:, :].reshape(self.height // 2, self.width // 2, 2)
-        
-        # 加载模型
+        self.uv_plane = self.nv12_buffer[self.height:, :].reshape(
+            self.height // 2, self.width // 2, 2
+        )
+
         try:
             self.models = dnn.load(model_path)
             self.model = self.models[0]
-            print(f"OSNet模型加载成功: {model_path}")
+            print(f"OSNet模型加载成功: {model_path}, input_size={input_size}, "
+                  f"preprocess_mode={preprocess_mode}")
         except Exception as e:
             raise RuntimeError(f"模型加载失败: {e}")
 
-    def bgr2nv12(self, image):
-        """BGR到NV12转换"""
-        resized = cv2.resize(image, self.input_size, interpolation=cv2.INTER_LINEAR)
+    # ---------- NV12 转换（向量化） ----------
+    def _bgr_to_nv12(self, bgr_img):
+        resized = cv2.resize(bgr_img, self.input_size, interpolation=cv2.INTER_LINEAR)
+        height, width = resized.shape[:2]
         yuv = cv2.cvtColor(resized, cv2.COLOR_BGR2YUV)
-        
-        # 复制Y平面
-        np.copyto(self.y_plane, yuv[:, :, 0])
-        
-        # 下采样UV分量
-        u_down = cv2.resize(yuv[:, :, 1], (self.width // 2, self.height // 2), 
-                           interpolation=cv2.INTER_LINEAR)
-        v_down = cv2.resize(yuv[:, :, 2], (self.width // 2, self.height // 2), 
-                           interpolation=cv2.INTER_LINEAR)
-        
-        # 交错UV平面
-        self.uv_plane[:, :, 0] = u_down
-        self.uv_plane[:, :, 1] = v_down
-        
-        return self.nv12_buffer
 
-    def extract_feature(self, image):
-        """提取特征"""
-        nv12_data = self.bgr2nv12(image)
-        input_tensor = nv12_data[np.newaxis, :]  # 添加batch维度
-        
-        # 推理
+        nv12 = np.zeros((height * 3 // 2, width), dtype=np.uint8)
+        nv12[:height, :] = yuv[:, :, 0]
+
+        u = cv2.resize(yuv[:, :, 1], (width // 2, height // 2),
+                       interpolation=cv2.INTER_LINEAR)
+        v = cv2.resize(yuv[:, :, 2], (width // 2, height // 2),
+                       interpolation=cv2.INTER_LINEAR)
+
+        uv = np.empty((height // 2, width), dtype=np.uint8)
+        uv[:, 0::2] = u
+        uv[:, 1::2] = v
+        nv12[height:, :] = uv
+        return nv12
+
+    # ---------- 推理 ----------
+    def _infer(self, bgr_img):
+        nv12 = self._bgr_to_nv12(bgr_img)
+        input_tensor = nv12[np.newaxis, :]
         outputs = self.model.forward(input_tensor)
-        
-        # 提取特征
+
         if hasattr(outputs[0], 'buffer'):
             features = outputs[0].buffer
         else:
             features = outputs[0]
-            
+
         features = np.squeeze(features)
         if features.ndim > 1:
             features = features.flatten()
-        
-        # 归一化
+
         norm = np.linalg.norm(features)
         if norm > 0:
             features = features / norm
-            
         return features
 
-    def extract_features_batch(self, bboxes, orig_img):
-        """批量提取特征"""
+    # ---------- 自适应底色 ----------
+    def compute_adaptive_pad_color(self, crop_bgr, mask_bool=None):
+        """
+        根据人体 Mask 内部平均亮度选择对比底色 (B,G,R)
+        浅衣->深底，深衣->浅底，彩色->中性灰
+        """
+        if crop_bgr is None or crop_bgr.size == 0:
+            return (128, 128, 128)
+
+        if mask_bool is not None and np.any(mask_bool):
+            pixels = crop_bgr[mask_bool]
+        else:
+            pixels = crop_bgr.reshape(-1, 3)
+
+        if pixels.size == 0:
+            return (128, 128, 128)
+
+        mean_bgr = pixels.mean(axis=0)
+        brightness = 0.114 * mean_bgr[0] + 0.587 * mean_bgr[1] + 0.299 * mean_bgr[2]
+
+        if brightness > 160:
+            return (20, 20, 20)
+        if brightness < 80:
+            return (230, 230, 230)
+        return (128, 128, 128)
+
+    # ---------- 模式1：native ----------
+    def preprocess_native(self, image, mask_bool=None, pad_color=None):
+        """原图 bbox 已裁好，直接 resize + NV12"""
+        return self._infer(image)
+
+    # ---------- 模式2：dataset ----------
+    def preprocess_dataset(self, image, mask_bool=None, pad_color=None):
+        """
+        对齐 build_reid_dataset.py 的抠图逻辑：
+        只保留 mask 内部人体像素，mask 外部涂黑（0,0,0）
+        mask_bool 应与 image 同尺寸
+        """
+        if mask_bool is None or not np.any(mask_bool):
+            return self._infer(image)
+
+        masked = np.zeros_like(image)
+        masked[mask_bool] = image[mask_bool]
+        return self._infer(masked)
+
+    # ---------- 模式3：adaptive ----------
+    def preprocess_adaptive(self, image, mask_bool=None, pad_color=None):
+        """
+        自适应底色：人体保留，背景填 pad_color
+        如果没传 pad_color，则现场计算一次
+        """
+        if mask_bool is not None and np.any(mask_bool):
+            if pad_color is None:
+                pad_color = self.compute_adaptive_pad_color(image, mask_bool)
+            canvas = np.full_like(image, pad_color)
+            canvas[mask_bool] = image[mask_bool]
+            return self._infer(canvas)
+        else:
+            if pad_color is None:
+                pad_color = self.compute_adaptive_pad_color(image, None)
+            canvas = np.full_like(image, pad_color)
+            # 无 mask 时直接整块替换没有意义，退化为 native
+            return self._infer(image)
+
+    # ---------- 统一入口 ----------
+    def extract_feature(self, image, mask_bool=None, pad_color=None):
+        """
+        参数:
+            image: 已裁剪的 BGR 图（bbox 内区域）
+            mask_bool: 与 image 同尺寸的 bool mask，可为 None
+            pad_color: 自适应模式下锁定的底色 (B,G,R)
+        """
+        if self.preprocess_mode == 'dataset':
+            return self.preprocess_dataset(image, mask_bool, pad_color)
+        if self.preprocess_mode == 'adaptive':
+            return self.preprocess_adaptive(image, mask_bool, pad_color)
+        return self.preprocess_native(image, mask_bool, pad_color)
+
+    # ---------- 批量 ----------
+    def extract_features_batch(self, bboxes, orig_img, masks=None, pad_colors=None):
+        """
+        bboxes: list [x, y, w, h]
+        masks: list of bool mask (与原图同尺寸)，可为 None
+        pad_colors: list of (B,G,R)，可为 None
+        """
         if len(bboxes) == 0:
             return []
-            
-        crops = []
+
         img_h, img_w = orig_img.shape[:2]
-        
-        for box in bboxes:
+        features = []
+
+        for idx, box in enumerate(bboxes):
             x1, y1, w, h = box
             x2, y2 = x1 + w, y1 + h
-            x1, y1, x2, y2 = max(0, x1), max(0, y1), min(img_w, x2), min(img_h, y2)
-            
-            if x2 > x1 and y2 > y1:
-                crop = orig_img[y1:y2, x1:x2]
-                crops.append(crop)
-        
-        if not crops:
-            return []
-        
-        features = []
-        for crop in crops:
+            x1, y1 = max(0, int(x1)), max(0, int(y1))
+            x2, y2 = min(img_w, int(x2)), min(img_h, int(y2))
+            if x2 <= x1 or y2 <= y1:
+                features.append(np.zeros(512, dtype=np.float32))
+                continue
+
+            crop = orig_img[y1:y2, x1:x2].copy()
+            crop_mask = None
+            if masks is not None and idx < len(masks) and masks[idx] is not None:
+                crop_mask = masks[idx][y1:y2, x1:x2]
+
+            pad_color = None
+            if pad_colors is not None and idx < len(pad_colors):
+                pad_color = pad_colors[idx]
+
             try:
-                feat = self.extract_feature(crop)
-                features.append(feat)
+                features.append(self.extract_feature(crop, crop_mask, pad_color))
             except Exception as e:
                 print(f"特征提取失败: {e}")
-                features.append(np.zeros(512, dtype=np.float32))  # 默认特征
-        
+                features.append(np.zeros(512, dtype=np.float32))
         return features
+
 
 # -------------------- 跟踪轨迹类 --------------------
 class BOTrack(BaseTrack):

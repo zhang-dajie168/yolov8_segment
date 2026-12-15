@@ -28,11 +28,12 @@ class TrackedTarget:
                  'last_seen_time', 'last_update_time', 'lost_frames', 'is_recovered',
                  'is_switched', 'original_track_id', 'recovery_time', 'update_paused',
                  'feature_history', 'last_feature_save_time', 'feature_save_interval',
-                 'feature_history_size')
+                 'feature_history_size', 'pad_color')
 
     def __init__(self, track_id: int, bbox: List[float], feature: np.ndarray,
                  height_pixels: float, timestamp: float,
-                 feature_history_size: int = 5, feature_save_interval: float = 1.0):
+                 feature_history_size: int = 5, feature_save_interval: float = 1.0,
+                 pad_color=(128, 128, 128)):
         self.track_id = track_id
         self.bbox = bbox
         self.feature = feature
@@ -46,6 +47,7 @@ class TrackedTarget:
         self.original_track_id = track_id
         self.recovery_time = None
         self.update_paused = False
+        self.pad_color = tuple(pad_color)
 
         self.feature_save_interval = feature_save_interval
         self.feature_history_size = feature_history_size
@@ -165,10 +167,12 @@ class YOLOv8SegROSNode(Node):
         self.declare_parameter('iou_threshold', 0.45)
         self.declare_parameter('max_processing_fps', 15)
         self.declare_parameter('tracking_protection_time', 5.0)
-        self.declare_parameter('reid_similarity_threshold', 0.8)
+        self.declare_parameter('reid_similarity_threshold', 0.87)
         self.declare_parameter('height_change_threshold', 0.15)
         self.declare_parameter('lost_timeout_threshold', 10.0)
-        self.declare_parameter('reid_model_path', 'osnet_64x128_nv12.bin')
+        self.declare_parameter('reid_model_path', 'osnet_x1_0_128x256_nv12.bin')
+        # ★ 新增：ReID 预处理模式 native / dataset / adaptive
+        self.declare_parameter('reid_preprocess_mode', 'native')
         self.declare_parameter('min_mask_points', 10)
         self.declare_parameter('center_rect_width_ratio', 0.3)
         self.declare_parameter('center_confirm_time', 3.0)
@@ -184,9 +188,9 @@ class YOLOv8SegROSNode(Node):
         self.declare_parameter('lost_frame_skip_height_threshold', 5)
         self.declare_parameter('feature_history_size', 5)
         self.declare_parameter('feature_save_interval', 1.0)
-        # ★ max + top3avg 双门限参数
-        self.declare_parameter('reid_max_similarity_threshold', 0.68)
-        self.declare_parameter('reid_top3_avg_threshold', 0.63)
+        # ★ max + top3avg 双门限参数（基于新交叉分析报告）
+        self.declare_parameter('reid_max_similarity_threshold', 0.85)
+        self.declare_parameter('reid_top3_avg_threshold', 0.81)
         self.declare_parameter('reid_recent_feature_k', 4)
         self.declare_parameter('reid_outlier_median_thresh', 0.5)
         self.declare_parameter('reid_soft_height_threshold', 0.35)
@@ -200,6 +204,7 @@ class YOLOv8SegROSNode(Node):
         self.reid_similarity_threshold = self.get_parameter('reid_similarity_threshold').value
         self.height_change_threshold = self.get_parameter('height_change_threshold').value
         self.lost_timeout_threshold = self.get_parameter('lost_timeout_threshold').value
+        self.reid_preprocess_mode = self.get_parameter('reid_preprocess_mode').value
         self.min_mask_points = self.get_parameter('min_mask_points').value
         self.center_rect_width_ratio = self.get_parameter('center_rect_width_ratio').value
         self.center_confirm_time = self.get_parameter('center_confirm_time').value
@@ -227,6 +232,7 @@ class YOLOv8SegROSNode(Node):
         self.get_logger().info(f"IoU阈值: {self.iou_threshold}")
         self.get_logger().info(f"最大处理帧率: {self.max_processing_fps}FPS")
         self.get_logger().info(f"跟踪保护时间: {self.tracking_protection_time}s")
+        self.get_logger().info(f"ReID预处理模式: {self.reid_preprocess_mode}")
         self.get_logger().info(f"ReID单值阈值(<=5帧): {self.reid_similarity_threshold}")
         self.get_logger().info(f"ReID max门限(>5帧): {self.reid_max_similarity_threshold}")
         self.get_logger().info(f"ReID top3avg门限(>5帧): {self.reid_top3_avg_threshold}")
@@ -252,8 +258,14 @@ class YOLOv8SegROSNode(Node):
 
         self.reid_encoder = None
         try:
-            self.reid_encoder = OSNetReID(reid_model_path)
-            self.get_logger().info(f"ReID模型加载成功: {reid_model_path}")
+            self.reid_encoder = OSNetReID(
+                reid_model_path,
+                input_size=(128, 256),
+                preprocess_mode=self.reid_preprocess_mode
+            )
+            self.get_logger().info(
+                f"ReID模型加载成功: {reid_model_path} | mode={self.reid_preprocess_mode}"
+            )
         except Exception as e:
             self.get_logger().error(f"ReID模型加载失败: {e}")
 
@@ -354,7 +366,28 @@ class YOLOv8SegROSNode(Node):
         contour_orig[:, 1] = np.clip(contour_orig[:, 1], 0, original_h - 1)
         return contour_orig
 
-    def extract_feature_from_bbox(self, image: np.ndarray, bbox: List[float]) -> np.ndarray:
+    def _mask_from_detinfo(self, det_info, original_w, original_h):
+        """从 mask_infos 的一项 (mc, corp, protos, bbox) 还原与原图同尺寸的 bool mask"""
+        mc, corp, protos, bbox = det_info
+        x1_c = max(0, min(int(corp[0]), 160))
+        y1_c = max(0, min(int(corp[1]), 160))
+        x2_c = max(0, min(int(corp[2]), 160))
+        y2_c = max(0, min(int(corp[3]), 160))
+        region_h, region_w = y2_c - y1_c, x2_c - x1_c
+        if region_h <= 0 or region_w <= 0:
+            return None
+        corp_region = protos[y1_c:y2_c, x1_c:x2_c, :].reshape(-1, 32)
+        mask_flat = (corp_region @ mc) > 0.0
+        mask_small = mask_flat.reshape(region_h, region_w)
+
+        mask_160 = np.zeros((160, 160), dtype=np.uint8)
+        mask_160[y1_c:y2_c, x1_c:x2_c] = (mask_small.astype(np.uint8) * 255)
+        mask_full = cv2.resize(mask_160, (original_w, original_h),
+                               interpolation=cv2.INTER_NEAREST)
+        return mask_full > 127
+
+    def extract_feature_from_bbox(self, image: np.ndarray, bbox: List[float],
+                                  det_info=None, pad_color=None, mask_infos=None) -> np.ndarray:
         x1, y1, x2, y2 = map(int, bbox)
         h, w = image.shape[:2]
         x1 = max(0, min(x1, w - 1))
@@ -363,14 +396,29 @@ class YOLOv8SegROSNode(Node):
         y2 = max(0, min(y2, h - 1))
         if x2 <= x1 or y2 <= y1:
             return np.zeros(512, dtype=np.float32)
+
         crop = image[y1:y2, x1:x2]
         if crop.size == 0:
             return np.zeros(512, dtype=np.float32)
+
+        crop_mask = None
+        if self.reid_preprocess_mode in ('dataset', 'adaptive'):
+            info = det_info
+            if info is None and mask_infos is not None:
+                det_idx = self._match_det_idx((x1, y1, x2, y2), mask_infos)
+                if det_idx != -1:
+                    info = mask_infos[det_idx]
+            if info is not None:
+                full_mask = self._mask_from_detinfo(info, w, h)
+                if full_mask is not None:
+                    crop_mask = full_mask[y1:y2, x1:x2]
+
         try:
             if self.reid_encoder is not None:
-                return self.reid_encoder.extract_feature(crop)
-            else:
-                return np.zeros(512, dtype=np.float32)
+                return self.reid_encoder.extract_feature(
+                    crop, mask_bool=crop_mask, pad_color=pad_color
+                )
+            return np.zeros(512, dtype=np.float32)
         except Exception as e:
             self.get_logger().warn(f"Feature extraction failed: {e}")
             return np.zeros(512, dtype=np.float32)
@@ -388,14 +436,43 @@ class YOLOv8SegROSNode(Node):
         sims = (stacked / norms) @ (candidate / cn)
         return sims.astype(np.float32)
 
-    def save_tracked_target(self, track_id: int, bbox: List[float], image: np.ndarray, timestamp: float):
+    def save_tracked_target(self, track_id: int, bbox: List[float], image: np.ndarray,
+                            timestamp: float, mask_infos=None):
+        det_info = None
+        if mask_infos is not None:
+            det_idx = self._match_det_idx(tuple(map(int, bbox)), mask_infos)
+            if det_idx != -1:
+                det_info = mask_infos[det_idx]
+
         if track_id not in self.tracked_targets:
-            feature = self.extract_feature_from_bbox(image, bbox)
+            pad_color = (128, 128, 128)
+            if self.reid_preprocess_mode == 'adaptive':
+                x1, y1, x2, y2 = map(int, bbox)
+                x1 = max(0, min(x1, image.shape[1] - 1))
+                y1 = max(0, min(y1, image.shape[0] - 1))
+                x2 = max(0, min(x2, image.shape[1] - 1))
+                y2 = max(0, min(y2, image.shape[0] - 1))
+                crop = image[y1:y2, x1:x2]
+                crop_mask = None
+                if det_info is not None and crop.size > 0:
+                    full_mask = self._mask_from_detinfo(det_info, image.shape[1], image.shape[0])
+                    if full_mask is not None:
+                        crop_mask = full_mask[y1:y2, x1:x2]
+                if self.reid_encoder is not None:
+                    pad_color = self.reid_encoder.compute_adaptive_pad_color(crop, crop_mask)
+                self.get_logger().info(
+                    f"目标 {track_id} 锁定自适应底色: {pad_color}"
+                )
+
+            feature = self.extract_feature_from_bbox(
+                image, bbox, det_info=det_info, pad_color=pad_color
+            )
             height_pixels = bbox[3] - bbox[1]
             self.tracked_targets[track_id] = TrackedTarget(
                 track_id, bbox, feature, height_pixels, timestamp,
                 feature_history_size=self.feature_history_size,
-                feature_save_interval=self.feature_save_interval)
+                feature_save_interval=self.feature_save_interval,
+                pad_color=pad_color)
             return
 
         target = self.tracked_targets[track_id]
@@ -407,14 +484,17 @@ class YOLOv8SegROSNode(Node):
             target.lost_frames = 0
             return
 
-        feature = self.extract_feature_from_bbox(image, bbox)
+        feature = self.extract_feature_from_bbox(
+            image, bbox, det_info=det_info, pad_color=target.pad_color
+        )
         height_pixels = bbox[3] - bbox[1]
         target.update(bbox, feature, height_pixels, timestamp)
 
-    def try_recover_lost_target(self, current_tracks: List[Dict], image: np.ndarray, timestamp: float) -> Optional[int]:
+    def try_recover_lost_target(self, current_tracks: List[Dict], image: np.ndarray,
+                                timestamp: float, mask_infos=None) -> Optional[int]:
         """立即尝试找回丢失的跟踪目标
 
-        - lost_frame_count <= 阈值：高度过滤 + 前一帧特征单值匹配（原逻辑）
+        - lost_frame_count <= 阈值：高度过滤 + 前一帧特征单值匹配
         - lost_frame_count >  阈值：软高度约束 + max + top3均值 双门限
         """
         if self.current_tracking_id is None or self.current_tracking_id not in self.tracked_targets:
@@ -493,7 +573,16 @@ class YOLOv8SegROSNode(Node):
                         f"{self.height_change_threshold}, 跳过")
                     continue
 
-            candidate_feature = self.extract_feature_from_bbox(image, bbox)
+            cand_det_info = None
+            if mask_infos is not None:
+                det_idx = self._match_det_idx(tuple(map(int, bbox)), mask_infos)
+                if det_idx != -1:
+                    cand_det_info = mask_infos[det_idx]
+
+            # ★ 用被找回目标的锁定底色统一处理候选 crop
+            candidate_feature = self.extract_feature_from_bbox(
+                image, bbox, det_info=cand_det_info, pad_color=target.pad_color
+            )
             if candidate_feature is None or not np.any(candidate_feature):
                 continue
 
@@ -502,8 +591,14 @@ class YOLOv8SegROSNode(Node):
                 continue
 
             if use_dual:
-                for idx, s in enumerate(sims):
-                    self.get_logger().info(f"  [候选 ID:{track_id}] 历史特征#{idx} 相似度: {s:.4f}")
+                sims_list = [float(s) for s in sims]
+                sims_str = ", ".join(
+                    [f"feat#{i}={s:.4f}" for i, s in enumerate(sims_list)]
+                )
+                self.get_logger().info(
+                    f"  [候选 ID:{track_id}] 历史特征数={len(sims_list)} "
+                    f"相似度: [{sims_str}]"
+                )
 
             s_max = float(sims.max())
             s_top3 = target.top3_mean_similarity(sims)
@@ -513,6 +608,8 @@ class YOLOv8SegROSNode(Node):
                       s_top3 >= self.reid_top3_avg_threshold)
                 self.get_logger().info(
                     f"候选 ID:{track_id} max={s_max:.4f} top3avg={s_top3:.4f} "
+                    f"阈值(max={self.reid_max_similarity_threshold}, "
+                    f"top3={self.reid_top3_avg_threshold}) "
                     f"高度变化={height_change:.3f} {'✓' if ok else '✗'}"
                 )
                 score = 0.6 * s_max + 0.4 * s_top3
@@ -568,7 +665,8 @@ class YOLOv8SegROSNode(Node):
                     target.original_track_id = self.current_tracking_id
                     self.tracked_targets[best_match_id] = target
 
-            self.save_tracked_target(best_match_id, target_bbox, image, timestamp)
+            self.save_tracked_target(best_match_id, target_bbox, image, timestamp,
+                                     mask_infos=mask_infos)
 
             self.target_lost_time = None
             self.lost_frame_count = 0
@@ -586,7 +684,8 @@ class YOLOv8SegROSNode(Node):
         return None
 
     def _verify_target_with_reid(self, target: TrackedTarget, track: Dict,
-                                 image: np.ndarray, timestamp: float) -> Optional[int]:
+                                 image: np.ndarray, timestamp: float,
+                                 mask_infos=None) -> Optional[int]:
         """目标重新出现时的 ReID 验证，与找回逻辑保持同一数学口径"""
         track_id = track['track_id']
         bbox = track['bbox']
@@ -619,7 +718,15 @@ class YOLOv8SegROSNode(Node):
         if not match_features or all(f is None or not np.any(f) for f in match_features):
             return None
 
-        candidate_feature = self.extract_feature_from_bbox(image, bbox)
+        det_info = None
+        if mask_infos is not None:
+            det_idx = self._match_det_idx(tuple(map(int, bbox)), mask_infos)
+            if det_idx != -1:
+                det_info = mask_infos[det_idx]
+
+        candidate_feature = self.extract_feature_from_bbox(
+            image, bbox, det_info=det_info, pad_color=target.pad_color
+        )
         if candidate_feature is None or not np.any(candidate_feature):
             return None
 
@@ -648,7 +755,8 @@ class YOLOv8SegROSNode(Node):
         target.mark_recovered(timestamp)
         target.update_paused = False
         target.recovery_time = None
-        self.save_tracked_target(target.track_id, bbox, image, timestamp)
+        self.save_tracked_target(target.track_id, bbox, image, timestamp,
+                                 mask_infos=mask_infos)
         self.target_lost_time = None
         self.lost_frame_count = 0
 
@@ -770,9 +878,12 @@ class YOLOv8SegROSNode(Node):
                                 if track_id in self.tracked_persons:
                                     self.tracked_persons[track_id]['is_tracking'] = True
                                     self.tracked_persons[track_id]['tracking_start_time'] = current_time
-                                    self.save_tracked_target(track_id, list(bbox), bgr_for_tracker, current_time)
+                                    self.save_tracked_target(
+                                        track_id, list(bbox), bgr_for_tracker, current_time,
+                                        mask_infos=mask_infos
+                                    )
                                     self.get_logger().info(
-                                        f"🎯 中心区域锁定目标 ID {track_id} (持续 {duration:.1f}s), "
+                                        f"🎯 中心区域锁定目标 ID {track_id} (持续 {duration:.1f}s)"
                                     )
                                     self.center_candidates.clear()
                                     break
@@ -810,7 +921,9 @@ class YOLOv8SegROSNode(Node):
                         current_tracks_dict = [{'track_id': tid, 'bbox': bbox}
                                                for tid, bbox in track_id_to_bbox.items()]
                         recovered_id = self.try_recover_lost_target(
-                            current_tracks_dict, bgr_for_tracker, current_time)
+                            current_tracks_dict, bgr_for_tracker, current_time,
+                            mask_infos=mask_infos
+                        )
                         if recovered_id is not None:
                             old_id = self.current_tracking_id
                             self.current_tracking_id = recovered_id
@@ -823,7 +936,9 @@ class YOLOv8SegROSNode(Node):
                             if recovered_id in track_id_to_bbox:
                                 self.save_tracked_target(
                                     recovered_id, list(track_id_to_bbox[recovered_id]),
-                                    bgr_for_tracker, current_time)
+                                    bgr_for_tracker, current_time,
+                                    mask_infos=mask_infos
+                                )
                             self.get_logger().info(
                                 f"ReID找回成功，从ID {old_id} 切换到新ID: {recovered_id}")
                 else:
@@ -835,7 +950,9 @@ class YOLOv8SegROSNode(Node):
                         if self.current_tracking_id in self.tracked_targets:
                             verified_id = self._verify_target_with_reid(
                                 self.tracked_targets[self.current_tracking_id],
-                                track, bgr_for_tracker, current_time)
+                                track, bgr_for_tracker, current_time,
+                                mask_infos=mask_infos
+                            )
                             if verified_id is not None:
                                 self.target_lost_time = None
                                 if self.current_tracking_id in self.tracked_targets:
@@ -857,7 +974,9 @@ class YOLOv8SegROSNode(Node):
                     if self.current_tracking_id is not None:
                         bbox = track_id_to_bbox[self.current_tracking_id]
                         self.save_tracked_target(
-                            self.current_tracking_id, list(bbox), bgr_for_tracker, current_time)
+                            self.current_tracking_id, list(bbox), bgr_for_tracker, current_time,
+                            mask_infos=mask_infos
+                        )
                         self.lost_frame_count = 0
                         det_idx = track_id_to_detidx.get(self.current_tracking_id, -1)
                         if det_idx != -1 and det_idx < len(mask_infos):
@@ -1098,6 +1217,7 @@ def main(args=None):
         print(f"Node initialization failed: {e}")
     finally:
         rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

@@ -2,15 +2,16 @@ YOLOv8SegROSNode:
   ros__parameters:
     # ==================== 模型路径 ====================
     model_path: "models/yolov8n_seg_person.bin"
-    reid_model_path: "models/osnet_64x128_nv12.bin"
-
+    reid_model_path: "models/osnet_x1_0_128x256_nv12.bin"
+    reid_preprocess_mode: dataset          #ReID 预处理模式 native / dataset / adaptive
+    
     # 锁定参数
     center_confirm_time: 3.0          # 站在中间多少秒锁定
     center_rect_width_ratio: 0.3      # 中心区域宽度占图像比例
     draw_center_zone: true            # 是否绘制中心区域
 
     # ReID 找回
-    reid_similarity_threshold: 0.65
+    reid_similarity_threshold: 0.85
     height_change_threshold: 0.3
     lost_timeout_threshold: 10.0
     
@@ -20,11 +21,11 @@ YOLOv8SegROSNode:
     feature_save_interval: 1.0
 
     # ★ max + top3avg 双门限参数
-    reid_max_similarity_threshold: 0.68
-    reid_top3_avg_threshold: 0.63
+    reid_max_similarity_threshold: 0.80
+    reid_top3_avg_threshold: 0.70
     reid_recent_feature_k: 4
-    reid_outlier_median_thresh: 0.5
-    reid_soft_height_threshold: 0.35
+    reid_outlier_median_thresh: 0.5    
+    reid_soft_height_threshold: 0.5    #丢失5帧之后高度软变化
 
 
     # 分割参数
