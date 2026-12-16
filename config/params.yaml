@@ -11,7 +11,7 @@ YOLOv8SegROSNode:
     draw_center_zone: true            # 是否绘制中心区域
 
     # ReID 找回
-    reid_similarity_threshold: 0.85
+    reid_similarity_threshold: 0.85   
     height_change_threshold: 0.3
     lost_timeout_threshold: 10.0
     
