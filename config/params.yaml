@@ -25,7 +25,7 @@ YOLOv8SegROSNode:
     reid_top3_avg_threshold: 0.70
     reid_recent_feature_k: 4
     reid_outlier_median_thresh: 0.5    
-    reid_soft_height_threshold: 0.5    #丢失5帧之后高度软变化
+    reid_soft_height_threshold: 2.0    #丢失5帧之后高度软变化
 
 
     # 分割参数

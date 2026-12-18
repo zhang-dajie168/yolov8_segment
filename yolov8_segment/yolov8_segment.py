@@ -894,6 +894,7 @@ class YOLOv8SegROSNode(Node):
             contour_published = False
             if self.current_tracking_id is not None:
                 if self.current_tracking_id not in current_track_ids:
+                    # ---------- 目标当前帧未出现：丢失分支 ----------
                     self.lost_frame_count += 1
 
                     if self.current_tracking_id in self.tracked_targets:
@@ -929,6 +930,7 @@ class YOLOv8SegROSNode(Node):
                             self.current_tracking_id = recovered_id
                             self.target_lost_time = None
                             self.lock_fixed = True
+                            self.lost_frame_count = 0          # 找回成功才清零
                             if recovered_id in self.tracked_persons:
                                 self.tracked_persons[recovered_id]['is_tracking'] = True
                                 self.tracked_persons[recovered_id]['tracking_start_time'] = current_time
@@ -942,6 +944,7 @@ class YOLOv8SegROSNode(Node):
                             self.get_logger().info(
                                 f"ReID找回成功，从ID {old_id} 切换到新ID: {recovered_id}")
                 else:
+                    # ---------- 目标当前帧出现（丢失后重新出现）：验证分支 ----------
                     if self.target_lost_time is not None:
                         track = {
                             'track_id': self.current_tracking_id,
@@ -957,12 +960,13 @@ class YOLOv8SegROSNode(Node):
                                 self.target_lost_time = None
                                 if self.current_tracking_id in self.tracked_targets:
                                     self.tracked_targets[self.current_tracking_id].lost_frames = 0
+                                self.lost_frame_count = 0      # ★ 验证成功才清零
                                 self.get_logger().info(
                                     f"目标 {self.current_tracking_id} 重新出现，ReID验证成功，继续跟踪")
                             else:
                                 if self.current_tracking_id in self.tracked_targets:
                                     self.tracked_targets[self.current_tracking_id].mark_lost()
-                                self.lost_frame_count += 1
+                                self.lost_frame_count += 1     # ★ 验证失败继续累加，不退化到单值通道
                                 if current_time - self.target_lost_time > self.lost_timeout_threshold:
                                     self.get_logger().warning(
                                         f"目标 {self.current_tracking_id} ReID验证失败超时，释放锁定")
@@ -977,7 +981,7 @@ class YOLOv8SegROSNode(Node):
                             self.current_tracking_id, list(bbox), bgr_for_tracker, current_time,
                             mask_infos=mask_infos
                         )
-                        self.lost_frame_count = 0
+                        # ★ 删除了原来的 self.lost_frame_count = 0（无条件清零）
                         det_idx = track_id_to_detidx.get(self.current_tracking_id, -1)
                         if det_idx != -1 and det_idx < len(mask_infos):
                             mc, corp, protos, _ = mask_infos[det_idx]
