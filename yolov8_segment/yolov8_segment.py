@@ -678,9 +678,16 @@ class YOLOv8SegROSNode(Node):
 
             return best_match_id
 
-        self.get_logger().warning(
-            f"目标 {self.current_tracking_id} ReID找回失败: 无候选通过 max+top3avg 双门限"
-        )
+        if use_dual:
+            self.get_logger().warning(
+                f"目标 {self.current_tracking_id} ReID找回失败: 无候选通过 max+top3avg 双门限"
+            )
+        else:
+            self.get_logger().warning(
+                f"目标 {self.current_tracking_id} ReID找回失败: 无候选通过单值匹配 "
+                f"(阈值={self.reid_similarity_threshold})"
+            )
+            
         return None
 
     def _verify_target_with_reid(self, target: TrackedTarget, track: Dict,
