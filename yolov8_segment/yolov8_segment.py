@@ -23,21 +23,34 @@ from .BOTSort_rdk import BOTSORT, OSNetReID
 
 
 class TrackedTarget:
-    """跟踪目标信息类 - 使用__slots__优化内存"""
-    __slots__ = ('track_id', 'bbox', 'feature', 'height_pixels', 'first_seen_time',
-                 'last_seen_time', 'last_update_time', 'lost_frames', 'is_recovered',
-                 'is_switched', 'original_track_id', 'recovery_time', 'update_paused',
-                 'feature_history', 'last_feature_save_time', 'feature_save_interval',
-                 'feature_history_size', 'pad_color')
+    """跟踪目标信息类"""
+    # 仅用于 ReID 特征质量筛选，不改变跟踪框或跟踪器的关联。
+    FEATURE_BORDER_RATIO = 0.02       # 距图像边缘小于宽/高的 2% 时不采样
+    FEATURE_MIN_CROP_COVERAGE = 0.85  # 跟踪裁剪框覆盖检测框的最小比例
+    FEATURE_MIN_SIZE_RATIO = 0.72     # 宽或高低于平滑参考尺寸的比例
+    FEATURE_MIN_AREA_RATIO = 0.65     # 面积低于平滑参考面积的比例
+    FEATURE_SIZE_TAU = 0.6            # 框宽高指数平滑时间常数（秒）
+    FEATURE_WINDOW = 0.35           # 保存时从最近有效样本中选择（秒）
+    FEATURE_REBASE_SECONDS = 1.5     # 非边缘尺寸持续稳定后允许适应新尺度
+
+    __slots__ = ('track_id', 'bbox', 'feature', 'height_pixels', 'reid_height_pixels',
+                 'first_seen_time', 'last_seen_time', 'last_update_time', 'lost_frames',
+                 'is_recovered', 'is_switched', 'original_track_id', 'recovery_time',
+                 'update_paused', 'feature_history', 'last_feature_save_time',
+                 'feature_save_interval', 'feature_history_size', 'pad_color',
+                 '_feature_size', '_feature_size_time',
+                 '_feature_candidates', '_last_sample_time', '_pending_size',
+                 '_pending_since', '_pending_time')
 
     def __init__(self, track_id: int, bbox: List[float], feature: np.ndarray,
                  height_pixels: float, timestamp: float,
                  feature_history_size: int = 5, feature_save_interval: float = 1.0,
-                 pad_color=(128, 128, 128)):
+                 pad_color=(128, 128, 128), frame_shape=None, detection_bbox=None):
         self.track_id = track_id
         self.bbox = bbox
-        self.feature = feature
+        self.feature = None
         self.height_pixels = height_pixels
+        self.reid_height_pixels: Optional[float] = None  # 首次通过特征筛选后才有可信高度
         self.first_seen_time = timestamp
         self.last_seen_time = timestamp
         self.last_update_time = timestamp
@@ -53,25 +66,127 @@ class TrackedTarget:
         self.feature_history_size = feature_history_size
         self.feature_history: deque = deque(maxlen=feature_history_size)
         self.last_feature_save_time = timestamp
-        if feature is not None and np.any(feature):
-            self.feature_history.append(feature.copy())
+        self._feature_size = None
+        self._feature_size_time = None
+        self._feature_candidates = deque(maxlen=32)
+        self._last_sample_time = float('-inf')
+        self._pending_size = None
+        self._pending_since = None
+        self._pending_time = None
+        self._observe_feature(feature, bbox, timestamp, frame_shape, detection_bbox)
 
-    def update(self, bbox: List[float], feature: np.ndarray, height_pixels: float, timestamp: float):
+    def update(self, bbox: List[float], feature: np.ndarray, height_pixels: float,
+               timestamp: float, frame_shape=None, detection_bbox=None):
         self.bbox = bbox
-        self.feature = feature
         self.height_pixels = height_pixels
         self.last_seen_time = timestamp
         self.last_update_time = timestamp
         self.lost_frames = 0
         self.is_recovered = False
-        self._maybe_save_feature(feature, timestamp)
+        self._observe_feature(feature, bbox, timestamp, frame_shape, detection_bbox)
 
-    def _maybe_save_feature(self, feature: np.ndarray, timestamp: float):
-        if feature is None or not np.any(feature):
+    def _clear_pending_size(self):
+        self._pending_size = None
+        self._pending_since = None
+        self._pending_time = None
+
+    def _feature_geometry_quality(self, crop_bbox, detection_bbox, frame_shape, timestamp):
+        """检查真实裁剪框和检测框，只对可信尺寸更新平滑参考。"""
+        if frame_shape is None or detection_bbox is None or len(detection_bbox) != 4:
+            self._clear_pending_size()
+            return None
+        h, w = frame_shape[:2]
+        if h <= 0 or w <= 0:
+            self._clear_pending_size()
+            return None
+        crop = np.asarray(crop_bbox, dtype=np.float64)
+        det = np.asarray(detection_bbox, dtype=np.float64)
+        if (crop.shape != (4,) or det.shape != (4,) or
+                not np.all(np.isfinite(crop)) or not np.all(np.isfinite(det))):
+            self._clear_pending_size()
+            return None
+        mx, my = w * self.FEATURE_BORDER_RATIO, h * self.FEATURE_BORDER_RATIO
+        for box in (crop, det):
+            x1, y1, x2, y2 = box
+            if x1 <= mx or y1 <= my or x2 >= w - mx or y2 >= h - my or x2 <= x1 or y2 <= y1:
+                self._clear_pending_size()
+                return None
+
+        dw, dh = det[2] - det[0], det[3] - det[1]
+        iw = max(0.0, min(crop[2], det[2]) - max(crop[0], det[0]))
+        ih = max(0.0, min(crop[3], det[3]) - max(crop[1], det[1]))
+        coverage = (iw * ih) / (dw * dh)
+        if coverage < self.FEATURE_MIN_CROP_COVERAGE:
+            self._clear_pending_size()
+            return None
+
+        size = np.array([dw, dh], dtype=np.float64)
+        if self._feature_size is None:
+            self._feature_size = size
+            self._feature_size_time = timestamp
+            self._clear_pending_size()
+            return float(coverage)
+
+        ratios = size / self._feature_size
+        area_ratio = float(np.prod(ratios))
+        if float(np.min(ratios)) < self.FEATURE_MIN_SIZE_RATIO or area_ratio < self.FEATURE_MIN_AREA_RATIO:
+            # 突然缩小先拒绝。持续位于画面内且尺寸稳定时，允许重新适应距离变化。
+            if (self._pending_size is None or timestamp < self._pending_time or
+                    timestamp - self._pending_time > 0.5 or
+                    np.max(np.abs(size / self._pending_size - 1.0)) > 0.12):
+                self._pending_size = size.copy()
+                self._pending_since = timestamp
+            else:
+                self._pending_size = 0.8 * self._pending_size + 0.2 * size
+            self._pending_time = timestamp
+            if timestamp - self._pending_since < self.FEATURE_REBASE_SECONDS:
+                return None
+            self._feature_size = self._pending_size.copy()
+            self._feature_size_time = timestamp
+            self._clear_pending_size()
+            return float(coverage)
+
+        self._clear_pending_size()
+        quality = float(coverage * min(1.0, float(np.min(ratios))))
+        dt = max(0.0, min(timestamp - self._feature_size_time, 0.25))
+        alpha = 1.0 - np.exp(-dt / self.FEATURE_SIZE_TAU)
+        self._feature_size = (1.0 - alpha) * self._feature_size + alpha * size
+        self._feature_size_time = timestamp
+        return quality
+
+    def _observe_feature(self, feature, bbox, timestamp, frame_shape, detection_bbox):
+        valid = (feature is not None and np.all(np.isfinite(feature)) and
+                 np.linalg.norm(feature) > 1e-8)
+        if valid:
+            quality = self._feature_geometry_quality(bbox, detection_bbox, frame_shape, timestamp)
+            if quality is not None:
+                # 可信高度跟随最新合格特征更新，和候选框一样取跟踪框的像素高度。
+                self.feature = feature.copy()
+                self.reid_height_pixels = self.height_pixels
+                if self._feature_candidates and timestamp < self._feature_candidates[-1][0]:
+                    self._feature_candidates.clear()
+                if self._feature_candidates and timestamp == self._feature_candidates[-1][0]:
+                    self._feature_candidates.pop()
+                self._feature_candidates.append((timestamp, quality, feature.copy()))
+        else:
+            self._clear_pending_size()
+        self._maybe_save_feature(timestamp)
+
+    def _maybe_save_feature(self, timestamp: float):
+        # 只保留短窗口内的实际观测，不用平滑框虚构图像中缺失的部分。
+        while self._feature_candidates and (
+                timestamp < self._feature_candidates[0][0] or
+                timestamp - self._feature_candidates[0][0] > self.FEATURE_WINDOW):
+            self._feature_candidates.popleft()
+        if self.feature_history and timestamp - self.last_feature_save_time < self.feature_save_interval:
             return
-        if timestamp - self.last_feature_save_time >= self.feature_save_interval:
-            self.feature_history.append(feature.copy())
-            self.last_feature_save_time = timestamp
+        candidates = [c for c in self._feature_candidates if c[0] > self._last_sample_time]
+        if not candidates:
+            return
+        sample_time, _, feature = max(candidates, key=lambda c: (c[1], c[0]))
+        self.feature_history.append(feature.copy())
+        self.last_feature_save_time = timestamp
+        self._last_sample_time = sample_time
 
     def mark_lost(self):
         self.lost_frames += 1
@@ -444,6 +559,10 @@ class YOLOv8SegROSNode(Node):
             if det_idx != -1:
                 det_info = mask_infos[det_idx]
 
+        # 使用检测框判断是否出画，同时检查实际用于提特征的跟踪裁剪框。
+        # 有检测列表但未匹配到检测时，本帧不写入特征。
+        detection_bbox = det_info[3] if det_info is not None else (bbox if mask_infos is None else ())
+
         if track_id not in self.tracked_targets:
             pad_color = (128, 128, 128)
             if self.reid_preprocess_mode == 'adaptive':
@@ -472,7 +591,8 @@ class YOLOv8SegROSNode(Node):
                 track_id, bbox, feature, height_pixels, timestamp,
                 feature_history_size=self.feature_history_size,
                 feature_save_interval=self.feature_save_interval,
-                pad_color=pad_color)
+                pad_color=pad_color, frame_shape=image.shape[:2],
+                detection_bbox=detection_bbox)
             return
 
         target = self.tracked_targets[track_id]
@@ -488,13 +608,14 @@ class YOLOv8SegROSNode(Node):
             image, bbox, det_info=det_info, pad_color=target.pad_color
         )
         height_pixels = bbox[3] - bbox[1]
-        target.update(bbox, feature, height_pixels, timestamp)
+        target.update(bbox, feature, height_pixels, timestamp,
+                      frame_shape=image.shape[:2], detection_bbox=detection_bbox)
 
     def try_recover_lost_target(self, current_tracks: List[Dict], image: np.ndarray,
                                 timestamp: float, mask_infos=None) -> Optional[int]:
         """立即尝试找回丢失的跟踪目标
 
-        - lost_frame_count <= 阈值：高度过滤 + 前一帧特征单值匹配
+        - lost_frame_count <= 阈值：高度过滤 + 最近可信特征单值匹配
         - lost_frame_count >  阈值：软高度约束 + max + top3均值 双门限
         """
         if self.current_tracking_id is None or self.current_tracking_id not in self.tracked_targets:
@@ -523,7 +644,7 @@ class YOLOv8SegROSNode(Node):
             match_features = [target.feature]
             self.get_logger().info(
                 f"目标 {self.current_tracking_id} 丢失 {self.lost_frame_count} 帧 "
-                f"(<={self.lost_frame_skip_height_threshold})，使用前一帧特征单值匹配 "
+                f"(<={self.lost_frame_skip_height_threshold})，使用最近可信特征单值匹配 "
                 f"(阈值={self.reid_similarity_threshold})"
             )
 
@@ -545,8 +666,12 @@ class YOLOv8SegROSNode(Node):
         if not candidate_tracks:
             return None
 
-        target_height_pixels = target.height_pixels
-        self.get_logger().info(f"目标 {self.current_tracking_id} 丢失时高度: {target_height_pixels:.1f}px")
+        target_height_pixels = target.reid_height_pixels
+        if target_height_pixels is None or target_height_pixels <= 0:
+            return None
+        self.get_logger().info(
+            f"目标 {self.current_tracking_id} ReID 参考高度 {target_height_pixels:.1f}px，"
+            f"最近跟踪框高度 {target.height_pixels:.1f}px")
 
         best_match_id = None
         best_score = -1.0
@@ -557,7 +682,7 @@ class YOLOv8SegROSNode(Node):
             bbox = track['bbox']
             x1, y1, x2, y2 = bbox
             candidate_height_pixels = y2 - y1
-            height_ratio = candidate_height_pixels / target_height_pixels if target_height_pixels > 0 else 0.0
+            height_ratio = candidate_height_pixels / target_height_pixels
             height_change = abs(1.0 - height_ratio)
 
             if use_dual:
@@ -631,7 +756,7 @@ class YOLOv8SegROSNode(Node):
             self.get_logger().info(
                 f"目标 {self.current_tracking_id} ReID找回成功! 匹配ID:{best_match_id} "
                 f"max={s_max:.4f} top3avg={s_top3:.4f} 丢失帧数={self.lost_frame_count} "
-                f"高度变化={hc:.3f} 使用特征={'历史双门限' if use_dual else '前一帧'}"
+                f"高度变化={hc:.3f} 使用特征={'历史双门限' if use_dual else '最近可信帧'}"
             )
 
             target_bbox = next(t['bbox'] for t in candidate_tracks if t['track_id'] == best_match_id)
@@ -651,6 +776,8 @@ class YOLOv8SegROSNode(Node):
                     for f in merged_history:
                         new_target.feature_history.append(f)
                     new_target.last_feature_save_time = timestamp
+                    # 切换到已有 ID 时沿用原目标的可信高度，直到新框通过质量筛选。
+                    new_target.reid_height_pixels = target_height_pixels
 
                     new_target.switch_to_new_id(best_match_id)
                     new_target.original_track_id = self.current_tracking_id
@@ -698,8 +825,10 @@ class YOLOv8SegROSNode(Node):
         bbox = track['bbox']
         x1, y1, x2, y2 = bbox
         candidate_height_pixels = y2 - y1
-        target_height_pixels = target.height_pixels
-        height_ratio = candidate_height_pixels / target_height_pixels if target_height_pixels > 0 else 0.0
+        target_height_pixels = target.reid_height_pixels
+        if target_height_pixels is None or target_height_pixels <= 0:
+            return None
+        height_ratio = candidate_height_pixels / target_height_pixels
         height_change = abs(1.0 - height_ratio)
 
         skip_height_filter = self.lost_frame_count > self.lost_frame_skip_height_threshold
